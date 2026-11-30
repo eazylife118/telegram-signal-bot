@@ -30,7 +30,9 @@ CHAT_ID = (
     or os.getenv("CHAT_ID", "").strip()
 )
 
-SCAN_INTERVAL = max(60, int(os.getenv("SCAN_INTERVAL_SECONDS", "180")))
+# Default scan interval is now 60 seconds.
+SCAN_INTERVAL = max(60, int(os.getenv("SCAN_INTERVAL_SECONDS", "60")))
+
 MIN_NET_PROFIT_PCT = float(os.getenv("MIN_NET_PROFIT_PCT", "1.0"))
 DEFAULT_TAKER_FEE = float(os.getenv("ESTIMATED_TAKER_FEE", "0.002"))
 
@@ -265,6 +267,7 @@ def initialize_exchanges():
         "ACTIVE STRATEGIES:\n"
         "1. INTER-EXCHANGE\n"
         "2. TRIANGULAR\n\n"
+        "SCAN INTERVAL: 60 SECONDS\n"
         "READ-ONLY MODE."
     )
 
@@ -294,7 +297,6 @@ def fetch_tickers(exchange_id, item):
 
             timestamp = ticker.get("timestamp")
 
-            # Reject old ticker data when an exchange provides timestamps.
             if timestamp:
                 age = int(time.time() * 1000) - int(timestamp)
                 if age < -60000 or age > 120000:
@@ -484,25 +486,31 @@ def verify_inter_exchange(candidate):
     buy_client = EXCHANGES[buy["exchange"]]["client"]
     sell_client = EXCHANGES[sell["exchange"]]["client"]
 
-    symbol = buy["symbol"]
+    # IMPORTANT FIX:
+    # Each exchange must use its OWN market symbol.
+    buy_symbol = buy["symbol"]
+    sell_symbol = sell["symbol"]
 
     try:
         buy_book = buy_client.fetch_order_book(
-            symbol, ORDER_BOOK_LIMIT
+            buy_symbol, ORDER_BOOK_LIMIT
         )
 
+        # Previously this incorrectly used buy_symbol.
+        # It now correctly uses sell_symbol.
         sell_book = sell_client.fetch_order_book(
-            symbol, ORDER_BOOK_LIMIT
+            sell_symbol, ORDER_BOOK_LIMIT
         )
 
         bought = buy_from_book(buy_book.get("asks"), budget)
+
         if not bought:
             return None
 
         base_amount, cost = bought
 
         if not check_market_minimum(
-            buy["exchange"], symbol, cost, base_amount
+            buy["exchange"], buy_symbol, cost, base_amount
         ):
             return None
 
@@ -514,12 +522,13 @@ def verify_inter_exchange(candidate):
             return None
 
         if not check_market_minimum(
-            sell["exchange"], symbol, proceeds, base_amount
+            sell["exchange"], sell_symbol, proceeds, base_amount
         ):
             return None
 
-        buy_fee = fee_rate(buy["exchange"], symbol)
-        sell_fee = fee_rate(sell["exchange"], symbol)
+        # Use the correct market's fee on each exchange.
+        buy_fee = fee_rate(buy["exchange"], buy_symbol)
+        sell_fee = fee_rate(sell["exchange"], sell_symbol)
 
         fee_cost = cost * buy_fee
         fee_sell = proceeds * sell_fee
@@ -545,7 +554,13 @@ def verify_inter_exchange(candidate):
 
     except Exception as exc:
         STATE["errors"] += 1
-        log.debug("Inter-exchange verification: %s", str(exc)[:150])
+        log.warning(
+            "Inter verification failed | %s | BUY %s | SELL %s | %s",
+            candidate["symbol"],
+            buy["exchange"],
+            sell["exchange"],
+            str(exc)[:180],
+        )
         return None
 
 
@@ -565,7 +580,6 @@ def find_triangular_candidates(rows):
         graph = defaultdict(list)
 
         for row in markets:
-            # quote -> base: buy base using quote
             graph[row["quote"]].append({
                 "row": row,
                 "source": row["quote"],
@@ -574,7 +588,6 @@ def find_triangular_candidates(rows):
                 "direction": "buy",
             })
 
-            # base -> quote: sell base for quote
             graph[row["base"]].append({
                 "row": row,
                 "source": row["base"],
@@ -583,7 +596,6 @@ def find_triangular_candidates(rows):
                 "direction": "sell",
             })
 
-        # Find three-leg cycles on this exchange.
         for start in QUOTE_BUDGETS:
             for first in graph.get(start, []):
                 middle = first["target"]
@@ -611,8 +623,8 @@ def find_triangular_candidates(rows):
                             continue
 
                         budget = QUOTE_BUDGETS[start]
-
                         estimated = budget
+
                         for edge in (first, second, third):
                             fee = fee_rate(
                                 exchange_id, edge["row"]["symbol"]
@@ -632,9 +644,8 @@ def find_triangular_candidates(rows):
                             "net_est_pct": net_est,
                         })
 
-    # Remove duplicate routes with different starting points only if
-    # their actual starting currency and route are identical.
     unique = {}
+
     for candidate in candidates:
         key = (
             candidate["exchange"],
@@ -649,10 +660,12 @@ def find_triangular_candidates(rows):
         )
 
         previous = unique.get(key)
+
         if previous is None or candidate["net_est_pct"] > previous["net_est_pct"]:
             unique[key] = candidate
 
     candidates = list(unique.values())
+
     candidates.sort(
         key=lambda x: x["net_est_pct"],
         reverse=True
@@ -664,10 +677,7 @@ def find_triangular_candidates(rows):
 
 
 def convert_through_book(exchange_id, edge, amount):
-    """
-    Execute a simulated conversion using actual order-book depth.
-    Fee is conservatively deducted from the output amount.
-    """
+    """Simulate one conversion using actual order-book depth."""
     row = edge["row"]
     client = EXCHANGES[exchange_id]["client"]
 
@@ -688,7 +698,6 @@ def convert_through_book(exchange_id, edge, amount):
             return None
 
     else:
-        # Selling base amount for quote.
         output = sell_into_book(book.get("bids"), amount)
 
         if output is None:
@@ -742,7 +751,11 @@ def verify_triangular(candidate):
 
     except Exception as exc:
         STATE["errors"] += 1
-        log.debug("Triangle verification: %s", str(exc)[:150])
+        log.warning(
+            "Triangle verification failed | %s | %s",
+            exchange_id,
+            str(exc)[:180],
+        )
         return None
 
 
@@ -959,6 +972,7 @@ def home():
             "inter_exchange",
             "triangular",
         ],
+        "scan_interval_seconds": SCAN_INTERVAL,
         "notification_policy": {
             "best_inter_exchange_per_scan": 1,
             "best_triangular_per_scan": 1,
