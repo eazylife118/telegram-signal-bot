@@ -1,3 +1,4 @@
+
 import os
 import time
 import logging
@@ -9,10 +10,14 @@ import ccxt
 import requests
 from flask import Flask, jsonify
 
-# MATU: read-only public spot-market arbitrage scanner.
-# It never places trades, requests private keys, or moves funds.
+# ============================================================
+# MATU - TWO STRATEGY READ-ONLY ARBITRAGE SCANNER
+# 1. INTER-EXCHANGE
+# 2. TRIANGULAR
+# ============================================================
 
 app = Flask(__name__)
+
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s | %(levelname)s | %(message)s"
@@ -20,18 +25,23 @@ logging.basicConfig(
 log = logging.getLogger("MATU")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID", "").strip()
-           or os.getenv("CHAT_ID", "").strip())
+CHAT_ID = (
+    os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    or os.getenv("CHAT_ID", "").strip()
+)
 
 SCAN_INTERVAL = max(60, int(os.getenv("SCAN_INTERVAL_SECONDS", "180")))
 MIN_NET_PROFIT_PCT = float(os.getenv("MIN_NET_PROFIT_PCT", "1.0"))
-# Conservative placeholder. Set this to your actual taker fee per exchange
-# before relying on any alert.
-ESTIMATED_TAKER_FEE = float(os.getenv("ESTIMATED_TAKER_FEE", "0.002"))
+DEFAULT_TAKER_FEE = float(os.getenv("ESTIMATED_TAKER_FEE", "0.002"))
+
 ORDER_BOOK_LIMIT = max(5, min(100, int(os.getenv("ORDER_BOOK_LIMIT", "20"))))
 MAX_WORKERS = max(2, min(8, int(os.getenv("MAX_WORKERS", "6"))))
 MAX_CANDIDATES = max(5, int(os.getenv("MAX_CANDIDATES", "30")))
+TRIANGLE_VERIFY_LIMIT = max(
+    5, int(os.getenv("TRIANGLE_VERIFY_LIMIT", "30"))
+)
 ALERT_COOLDOWN = max(60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800")))
+
 QUOTE_BUDGETS = {
     "USDT": float(os.getenv("BUDGET_USDT", "20")),
     "USDC": float(os.getenv("BUDGET_USDC", "20")),
@@ -42,17 +52,25 @@ QUOTE_BUDGETS = {
     "USD": float(os.getenv("BUDGET_USD", "20")),
 }
 
-# Only the platforms selected from the user's screenshots + Binance.
-# No automatic discovery of unrelated exchanges.
 EXCHANGE_IDS = [
-    "binance", "bingx", "bitget", "bitrue", "bybit", "cex",
-    "digifinex", "gate", "htx", "latoken", "lbank", "mexc",
-    "phemex", "poloniex", "toobit", "weex", "xt"
+    "digifinex",
+    "cex",
+    "bingx",
+    "bitrue",
+    "htx",
+    "latoken",
+    "bitget",
+    "mexc",
+    "poloniex",
+    "phemex",
+    "gate",
+    "weex",
 ]
 
 EXCHANGES = {}
 EXCHANGE_TESTS = {}
 ALERT_TIMES = {}
+
 SCAN_LOCK = threading.Lock()
 STOP_EVENT = threading.Event()
 
@@ -64,82 +82,128 @@ STATE = {
     "exchanges_failed": 0,
     "spot_markets": 0,
     "ticker_rows": 0,
-    "candidates_checked": 0,
-    "verified_opportunities": 0,
-    "alerts_sent": 0,
+    "inter_exchange_candidates": 0,
+    "triangular_candidates": 0,
+    "inter_exchange_verified": 0,
+    "triangular_verified": 0,
+    "inter_exchange_alerts": 0,
+    "triangular_alerts": 0,
     "errors": 0,
 }
 
 
+# ============================================================
+# TELEGRAM
+# ============================================================
+
 def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
-        log.info("Telegram not configured; message follows:\n%s", message)
+        log.info("Telegram not configured:\n%s", message)
         return False
+
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={"chat_id": CHAT_ID, "text": message,
-                  "disable_web_page_preview": True},
-            timeout=15
+            json={
+                "chat_id": CHAT_ID,
+                "text": message,
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
         )
         response.raise_for_status()
         return True
+
     except Exception as exc:
         STATE["errors"] += 1
-        log.error("Telegram send failed: %s", str(exc)[:200])
+        log.error("Telegram error: %s", str(exc)[:200])
         return False
 
 
+def fee_rate(exchange_id, symbol):
+    """Use published CCXT market taker fee or configured fallback."""
+    try:
+        market = EXCHANGES[exchange_id]["markets"][symbol]
+        fee = market.get("taker")
+
+        if fee is not None:
+            fee = float(fee)
+            if 0 <= fee < 0.1:
+                return fee
+
+    except Exception:
+        pass
+
+    return DEFAULT_TAKER_FEE
+
+
+# ============================================================
+# EXCHANGE INITIALIZATION
+# ============================================================
+
 def create_and_test_exchange(exchange_id):
-    """Load markets, fetch real tickers, then test one real order book."""
     try:
         exchange_class = getattr(ccxt, exchange_id)
+
         client = exchange_class({
             "enableRateLimit": True,
             "timeout": 20000,
-            "options": {"defaultType": "spot"}
+            "options": {"defaultType": "spot"},
         })
 
         client.load_markets()
+
         markets = {
-            symbol: market for symbol, market in client.markets.items()
+            symbol: market
+            for symbol, market in client.markets.items()
             if market.get("spot") is True
             and market.get("active") is not False
-            and market.get("base") and market.get("quote")
+            and market.get("base")
+            and market.get("quote")
             and market.get("base") != market.get("quote")
         }
+
         if not markets:
-            raise RuntimeError("No active spot markets")
+            raise RuntimeError("No eligible spot markets")
 
         if client.has.get("fetchTickers") is not True:
-            raise RuntimeError("CCXT bulk ticker endpoint not supported")
+            raise RuntimeError("Bulk ticker endpoint unavailable")
+
         if client.has.get("fetchOrderBook") is not True:
-            raise RuntimeError("CCXT order-book endpoint not supported")
+            raise RuntimeError("Order book endpoint unavailable")
 
         tickers = client.fetch_tickers()
         usable = []
+
         for symbol, ticker in tickers.items():
             if symbol not in markets:
                 continue
-            bid, ask = ticker.get("bid"), ticker.get("ask")
-            if bid and ask and float(bid) > 0 and float(ask) >= float(bid):
+
+            try:
+                bid = float(ticker.get("bid") or 0)
+                ask = float(ticker.get("ask") or 0)
+            except (TypeError, ValueError):
+                continue
+
+            if bid > 0 and ask >= bid:
                 usable.append(symbol)
 
         if not usable:
-            raise RuntimeError("Ticker endpoint returned no usable spot bid/ask")
+            raise RuntimeError("No usable spot bid/ask")
 
-        # Verify order-book endpoint using a symbol returned by live tickers.
-        probe_symbol = usable[0]
-        book = client.fetch_order_book(probe_symbol, 5)
+        probe = usable[0]
+        book = client.fetch_order_book(probe, 5)
+
         if not book or not book.get("bids") or not book.get("asks"):
-            raise RuntimeError(f"Order book empty for test market {probe_symbol}")
+            raise RuntimeError("Order book test failed")
 
         return exchange_id, {
             "client": client,
             "markets": markets,
-            "test_symbol": probe_symbol,
+            "test_symbol": probe,
             "ticker_count": len(usable),
         }, None
+
     except Exception as exc:
         return exchange_id, None, str(exc)[:240]
 
@@ -147,65 +211,95 @@ def create_and_test_exchange(exchange_id):
 def initialize_exchanges():
     EXCHANGES.clear()
     EXCHANGE_TESTS.clear()
+
     STATE["status"] = "testing_exchange_apis"
     STATE["exchanges_tested"] = len(EXCHANGE_IDS)
 
-    log.info("Testing public APIs for %s selected exchanges", len(EXCHANGE_IDS))
+    log.info("Testing %s selected exchanges", len(EXCHANGE_IDS))
+
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = [pool.submit(create_and_test_exchange, eid)
-                   for eid in EXCHANGE_IDS]
+        futures = [
+            pool.submit(create_and_test_exchange, eid)
+            for eid in EXCHANGE_IDS
+        ]
+
         for future in as_completed(futures):
-            exchange_id, result, error = future.result()
+            eid, result, error = future.result()
+
             if result:
-                EXCHANGES[exchange_id] = result
-                EXCHANGE_TESTS[exchange_id] = {
+                EXCHANGES[eid] = result
+
+                EXCHANGE_TESTS[eid] = {
                     "status": "working",
                     "test_market": result["test_symbol"],
                     "usable_tickers": result["ticker_count"],
                     "active_spot_markets": len(result["markets"]),
                 }
-                log.info("%s API OK: %s markets, %s tickers",
-                         exchange_id, len(result["markets"]),
-                         result["ticker_count"])
+
+                log.info(
+                    "%s API OK: %s markets, %s tickers",
+                    eid,
+                    len(result["markets"]),
+                    result["ticker_count"],
+                )
+
             else:
-                EXCHANGE_TESTS[exchange_id] = {
-                    "status": "failed_or_unsupported",
-                    "reason": error
+                EXCHANGE_TESTS[eid] = {
+                    "status": "failed",
+                    "reason": error,
                 }
-                log.warning("%s skipped: %s", exchange_id, error)
+                log.warning("%s skipped: %s", eid, error)
 
     STATE["exchanges_working"] = len(EXCHANGES)
     STATE["exchanges_failed"] = len(EXCHANGE_IDS) - len(EXCHANGES)
-    STATE["spot_markets"] = sum(len(x["markets"]) for x in EXCHANGES.values())
-
-    send_telegram(
-        "MATU API TEST COMPLETE\n"
-        f"Selected exchanges: {len(EXCHANGE_IDS)}\n"
-        f"Working: {STATE['exchanges_working']}\n"
-        f"Skipped/failed: {STATE['exchanges_failed']}\n"
-        f"Active spot markets: {STATE['spot_markets']}\n"
-        "Only exchanges passing live ticker and order-book tests will be scanned.\n"
-        "Read-only mode: no trades or transfers."
+    STATE["spot_markets"] = sum(
+        len(x["markets"]) for x in EXCHANGES.values()
     )
 
+    send_telegram(
+        "MATU INITIALIZATION COMPLETE\n\n"
+        f"Selected exchanges: {len(EXCHANGE_IDS)}\n"
+        f"Working: {STATE['exchanges_working']}\n"
+        f"Failed: {STATE['exchanges_failed']}\n"
+        f"Eligible spot markets: {STATE['spot_markets']}\n\n"
+        "ACTIVE STRATEGIES:\n"
+        "1. INTER-EXCHANGE\n"
+        "2. TRIANGULAR\n\n"
+        "READ-ONLY MODE."
+    )
+
+
+# ============================================================
+# TICKER COLLECTION
+# ============================================================
 
 def fetch_tickers(exchange_id, item):
     try:
         tickers = item["client"].fetch_tickers()
         rows = []
+
         for symbol, ticker in tickers.items():
             market = item["markets"].get(symbol)
             if not market:
                 continue
-            bid, ask = ticker.get("bid"), ticker.get("ask")
-            if bid is None or ask is None:
-                continue
+
             try:
-                bid, ask = float(bid), float(ask)
+                bid = float(ticker.get("bid") or 0)
+                ask = float(ticker.get("ask") or 0)
             except (TypeError, ValueError):
                 continue
-            if bid <= 0 or ask < bid or ask <= 0:
+
+            if bid <= 0 or ask < bid:
                 continue
+
+            timestamp = ticker.get("timestamp")
+
+            # Reject old ticker data when an exchange provides timestamps.
+            if timestamp:
+                age = int(time.time() * 1000) - int(timestamp)
+                if age < -60000 or age > 120000:
+                    continue
+
             rows.append({
                 "exchange": exchange_id,
                 "symbol": symbol,
@@ -215,125 +309,227 @@ def fetch_tickers(exchange_id, item):
                 "quote_id": market.get("quoteId"),
                 "bid": bid,
                 "ask": ask,
-                "timestamp": ticker.get("timestamp"),
+                "timestamp": timestamp,
             })
+
         return rows
+
     except Exception as exc:
         STATE["errors"] += 1
-        log.warning("%s ticker request failed: %s", exchange_id, str(exc)[:180])
+        log.warning("%s ticker error: %s", exchange_id, str(exc)[:160])
         return []
 
 
 def collect_tickers():
     rows = []
+
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = [pool.submit(fetch_tickers, eid, item)
-                   for eid, item in EXCHANGES.items()]
+        futures = [
+            pool.submit(fetch_tickers, eid, item)
+            for eid, item in EXCHANGES.items()
+        ]
+
         for future in as_completed(futures):
             rows.extend(future.result())
+
     STATE["ticker_rows"] = len(rows)
     return rows
 
 
-def find_candidates(rows):
+# ============================================================
+# ORDER BOOK SIMULATION
+# ============================================================
+
+def buy_from_book(asks, budget):
+    """Spend quote currency against asks and return acquired base."""
+    remaining = budget
+    acquired = 0.0
+    spent = 0.0
+
+    for price, available in asks or []:
+        price = float(price)
+        available = float(available)
+
+        if price <= 0 or available <= 0:
+            continue
+
+        cost = min(remaining, price * available)
+        acquired += cost / price
+        spent += cost
+        remaining -= cost
+
+        if remaining <= max(1e-10, budget * 1e-8):
+            break
+
+    if spent <= 0 or remaining > budget * 0.01:
+        return None
+
+    return acquired, spent
+
+
+def sell_into_book(bids, amount):
+    """Sell base currency against bids and return quote proceeds."""
+    remaining = amount
+    proceeds = 0.0
+
+    for price, available in bids or []:
+        price = float(price)
+        available = float(available)
+
+        if price <= 0 or available <= 0:
+            continue
+
+        sold = min(remaining, available)
+        proceeds += sold * price
+        remaining -= sold
+
+        if remaining <= max(1e-10, amount * 1e-8):
+            break
+
+    if proceeds <= 0 or remaining > amount * 0.01:
+        return None
+
+    return proceeds
+
+
+def check_market_minimum(exchange_id, symbol, cost, amount):
+    try:
+        market = EXCHANGES[exchange_id]["markets"][symbol]
+        limits = market.get("limits") or {}
+
+        min_cost = (limits.get("cost") or {}).get("min")
+        min_amount = (limits.get("amount") or {}).get("min")
+
+        if min_cost is not None and cost < float(min_cost):
+            return False
+
+        if min_amount is not None and amount < float(min_amount):
+            return False
+
+        return True
+
+    except Exception:
+        return False
+
+
+# ============================================================
+# STRATEGY 1: INTER-EXCHANGE ARBITRAGE
+# ============================================================
+
+def find_inter_exchange_candidates(rows):
     grouped = defaultdict(list)
+
     for row in rows:
-        # Same normalized symbol and quote only; do not compare different quotes.
         grouped[(row["base"], row["quote"])].append(row)
 
     candidates = []
+
     for (base, quote), markets in grouped.items():
-        if len(markets) < 2:
+        if quote not in QUOTE_BUDGETS or len(markets) < 2:
             continue
+
         for buy in markets:
             for sell in markets:
                 if buy["exchange"] == sell["exchange"]:
                     continue
-                # Avoid comparing assets with different exchange-specific IDs
-                # when both exchanges expose those IDs.
-                if (buy["base_id"] and sell["base_id"]
-                        and buy["base_id"].lower() != sell["base_id"].lower()):
-                    continue
-                if (buy["quote_id"] and sell["quote_id"]
-                        and buy["quote_id"].lower() != sell["quote_id"].lower()):
-                    continue
-                gross = (sell["bid"] / buy["ask"] - 1) * 100
-                net_est = (
-                    sell["bid"] * (1 - ESTIMATED_TAKER_FEE)
-                    / (buy["ask"] * (1 + ESTIMATED_TAKER_FEE)) - 1
-                ) * 100
-                if gross > 0:
-                    candidates.append({
-                        "symbol": f"{base}/{quote}",
-                        "quote": quote,
-                        "buy": buy,
-                        "sell": sell,
-                        "gross_pct": gross,
-                        "net_est_pct": net_est,
-                    })
 
-    candidates.sort(key=lambda x: x["net_est_pct"], reverse=True)
-    STATE["candidates_checked"] = len(candidates)
+                if (
+                    buy["base_id"] and sell["base_id"]
+                    and buy["base_id"].lower() != sell["base_id"].lower()
+                ):
+                    continue
+
+                if (
+                    buy["quote_id"] and sell["quote_id"]
+                    and buy["quote_id"].lower() != sell["quote_id"].lower()
+                ):
+                    continue
+
+                gross = (sell["bid"] / buy["ask"] - 1) * 100
+
+                if gross <= 0:
+                    continue
+
+                buy_fee = fee_rate(buy["exchange"], buy["symbol"])
+                sell_fee = fee_rate(sell["exchange"], sell["symbol"])
+
+                net_est = (
+                    sell["bid"] * (1 - sell_fee)
+                    / (buy["ask"] * (1 + buy_fee)) - 1
+                ) * 100
+
+                candidates.append({
+                    "symbol": f"{base}/{quote}",
+                    "quote": quote,
+                    "buy": buy,
+                    "sell": sell,
+                    "net_est_pct": net_est,
+                })
+
+    candidates.sort(
+        key=lambda x: x["net_est_pct"],
+        reverse=True
+    )
+
+    STATE["inter_exchange_candidates"] = len(candidates)
     return candidates[:MAX_CANDIDATES]
 
 
-def simulate_buy(asks, budget):
-    remaining = budget
-    acquired = spent = 0.0
-    for price, amount in asks or []:
-        price, amount = float(price), float(amount)
-        if price <= 0 or amount <= 0:
-            continue
-        cost = min(remaining, price * amount)
-        acquired += cost / price
-        spent += cost
-        remaining -= cost
-        if remaining <= max(1e-10, budget * 1e-8):
-            break
-    if spent <= 0 or remaining > budget * 0.01:
-        return None
-    return acquired, spent
+def verify_inter_exchange(candidate):
+    buy = candidate["buy"]
+    sell = candidate["sell"]
 
+    budget = QUOTE_BUDGETS[candidate["quote"]]
 
-def simulate_sell(bids, amount):
-    remaining = amount
-    proceeds = 0.0
-    for price, available in bids or []:
-        price, available = float(price), float(available)
-        if price <= 0 or available <= 0:
-            continue
-        sold = min(remaining, available)
-        proceeds += sold * price
-        remaining -= sold
-        if remaining <= max(1e-10, amount * 1e-8):
-            break
-    if proceeds <= 0 or remaining > amount * 0.01:
-        return None
-    return proceeds
-
-
-def verify_candidate(candidate):
-    buy, sell = candidate["buy"], candidate["sell"]
-    budget = QUOTE_BUDGETS.get(candidate["quote"])
-    if not budget:
-        return None
     buy_client = EXCHANGES[buy["exchange"]]["client"]
     sell_client = EXCHANGES[sell["exchange"]]["client"]
+
     symbol = buy["symbol"]
+
     try:
-        buy_book = buy_client.fetch_order_book(symbol, ORDER_BOOK_LIMIT)
-        sell_book = sell_client.fetch_order_book(symbol, ORDER_BOOK_LIMIT)
-        bought = simulate_buy(buy_book.get("asks"), budget)
+        buy_book = buy_client.fetch_order_book(
+            symbol, ORDER_BOOK_LIMIT
+        )
+
+        sell_book = sell_client.fetch_order_book(
+            symbol, ORDER_BOOK_LIMIT
+        )
+
+        bought = buy_from_book(buy_book.get("asks"), budget)
         if not bought:
             return None
+
         base_amount, cost = bought
-        proceeds = simulate_sell(sell_book.get("bids"), base_amount)
+
+        if not check_market_minimum(
+            buy["exchange"], symbol, cost, base_amount
+        ):
+            return None
+
+        proceeds = sell_into_book(
+            sell_book.get("bids"), base_amount
+        )
+
         if proceeds is None:
             return None
-        buy_fee = cost * ESTIMATED_TAKER_FEE
-        sell_fee = proceeds * ESTIMATED_TAKER_FEE
-        net = proceeds - sell_fee - cost - buy_fee
+
+        if not check_market_minimum(
+            sell["exchange"], symbol, proceeds, base_amount
+        ):
+            return None
+
+        buy_fee = fee_rate(buy["exchange"], symbol)
+        sell_fee = fee_rate(sell["exchange"], symbol)
+
+        fee_cost = cost * buy_fee
+        fee_sell = proceeds * sell_fee
+
+        net = proceeds - fee_sell - cost - fee_cost
         net_pct = net / cost * 100 if cost else -999
+
+        if net <= 0:
+            return None
+
         return {
             "symbol": candidate["symbol"],
             "quote": candidate["quote"],
@@ -341,87 +537,416 @@ def verify_candidate(candidate):
             "sell_exchange": sell["exchange"],
             "buy_cost": cost,
             "sell_proceeds": proceeds,
-            "fees": buy_fee + sell_fee,
+            "fees": fee_cost + fee_sell,
             "net": net,
             "net_pct": net_pct,
             "base_amount": base_amount,
         }
+
     except Exception as exc:
         STATE["errors"] += 1
-        log.debug("Order book verification failed: %s", str(exc)[:180])
+        log.debug("Inter-exchange verification: %s", str(exc)[:150])
         return None
 
 
-def alert_opportunity(result):
-    key = (result["symbol"], result["buy_exchange"], result["sell_exchange"])
+# ============================================================
+# STRATEGY 2: TRIANGULAR ARBITRAGE
+# ============================================================
+
+def find_triangular_candidates(rows):
+    by_exchange = defaultdict(list)
+
+    for row in rows:
+        by_exchange[row["exchange"]].append(row)
+
+    candidates = []
+
+    for exchange_id, markets in by_exchange.items():
+        graph = defaultdict(list)
+
+        for row in markets:
+            # quote -> base: buy base using quote
+            graph[row["quote"]].append({
+                "row": row,
+                "source": row["quote"],
+                "target": row["base"],
+                "rate": 1 / row["ask"],
+                "direction": "buy",
+            })
+
+            # base -> quote: sell base for quote
+            graph[row["base"]].append({
+                "row": row,
+                "source": row["base"],
+                "target": row["quote"],
+                "rate": row["bid"],
+                "direction": "sell",
+            })
+
+        # Find three-leg cycles on this exchange.
+        for start in QUOTE_BUDGETS:
+            for first in graph.get(start, []):
+                middle = first["target"]
+
+                if middle == start:
+                    continue
+
+                for second in graph.get(middle, []):
+                    end = second["target"]
+
+                    if end == start or end == middle:
+                        continue
+
+                    if second["row"]["symbol"] == first["row"]["symbol"]:
+                        continue
+
+                    for third in graph.get(end, []):
+                        if third["target"] != start:
+                            continue
+
+                        if third["row"]["symbol"] in (
+                            first["row"]["symbol"],
+                            second["row"]["symbol"]
+                        ):
+                            continue
+
+                        budget = QUOTE_BUDGETS[start]
+
+                        estimated = budget
+                        for edge in (first, second, third):
+                            fee = fee_rate(
+                                exchange_id, edge["row"]["symbol"]
+                            )
+                            estimated *= edge["rate"] * (1 - fee)
+
+                        net_est = (estimated / budget - 1) * 100
+
+                        if net_est <= 0:
+                            continue
+
+                        candidates.append({
+                            "exchange": exchange_id,
+                            "start": start,
+                            "budget": budget,
+                            "edges": [first, second, third],
+                            "net_est_pct": net_est,
+                        })
+
+    # Remove duplicate routes with different starting points only if
+    # their actual starting currency and route are identical.
+    unique = {}
+    for candidate in candidates:
+        key = (
+            candidate["exchange"],
+            candidate["start"],
+            tuple(
+                (
+                    edge["row"]["symbol"],
+                    edge["direction"]
+                )
+                for edge in candidate["edges"]
+            ),
+        )
+
+        previous = unique.get(key)
+        if previous is None or candidate["net_est_pct"] > previous["net_est_pct"]:
+            unique[key] = candidate
+
+    candidates = list(unique.values())
+    candidates.sort(
+        key=lambda x: x["net_est_pct"],
+        reverse=True
+    )
+
+    STATE["triangular_candidates"] = len(candidates)
+
+    return candidates[:TRIANGLE_VERIFY_LIMIT]
+
+
+def convert_through_book(exchange_id, edge, amount):
+    """
+    Execute a simulated conversion using actual order-book depth.
+    Fee is conservatively deducted from the output amount.
+    """
+    row = edge["row"]
+    client = EXCHANGES[exchange_id]["client"]
+
+    symbol = row["symbol"]
+    book = client.fetch_order_book(symbol, ORDER_BOOK_LIMIT)
+
+    if edge["direction"] == "buy":
+        result = buy_from_book(book.get("asks"), amount)
+
+        if not result:
+            return None
+
+        output, spent = result
+
+        if not check_market_minimum(
+            exchange_id, symbol, spent, output
+        ):
+            return None
+
+    else:
+        # Selling base amount for quote.
+        output = sell_into_book(book.get("bids"), amount)
+
+        if output is None:
+            return None
+
+        if not check_market_minimum(
+            exchange_id, symbol, output, amount
+        ):
+            return None
+
+    fee = fee_rate(exchange_id, symbol)
+    output_after_fee = output * (1 - fee)
+
+    return output_after_fee
+
+
+def verify_triangular(candidate):
+    exchange_id = candidate["exchange"]
+    amount = candidate["budget"]
+
+    try:
+        for edge in candidate["edges"]:
+            amount = convert_through_book(
+                exchange_id, edge, amount
+            )
+
+            if amount is None or amount <= 0:
+                return None
+
+        initial = candidate["budget"]
+        net = amount - initial
+        net_pct = net / initial * 100
+
+        if net <= 0:
+            return None
+
+        route = " -> ".join(
+            [candidate["start"]]
+            + [edge["target"] for edge in candidate["edges"]]
+        )
+
+        return {
+            "exchange": exchange_id,
+            "start": candidate["start"],
+            "route": route,
+            "initial": initial,
+            "final": amount,
+            "net": net,
+            "net_pct": net_pct,
+        }
+
+    except Exception as exc:
+        STATE["errors"] += 1
+        log.debug("Triangle verification: %s", str(exc)[:150])
+        return None
+
+
+# ============================================================
+# BEST OPPORTUNITY NOTIFICATIONS
+# ============================================================
+
+def alert_best_inter_exchange(result):
+    key = (
+        "INTER",
+        result["symbol"],
+        result["buy_exchange"],
+        result["sell_exchange"],
+    )
+
     now = time.time()
+
     if now - ALERT_TIMES.get(key, 0) < ALERT_COOLDOWN:
         return
+
     message = (
-        "MATU â ORDER-BOOK VERIFIED ARBITRAGE CANDIDATE\n\n"
+        "MATU | BEST INTER-EXCHANGE OPPORTUNITY\n\n"
         f"Pair: {result['symbol']}\n"
-        f"Buy on: {result['buy_exchange']}\n"
-        f"Sell on: {result['sell_exchange']}\n"
+        f"BUY EXCHANGE: {result['buy_exchange']}\n"
+        f"SELL EXCHANGE: {result['sell_exchange']}\n\n"
         f"Buy cost: {result['buy_cost']:.8g} {result['quote']}\n"
         f"Sell proceeds: {result['sell_proceeds']:.8g} {result['quote']}\n"
-        f"Estimated trading fees: {result['fees']:.8g} {result['quote']}\n"
-        f"Estimated net: {result['net']:.8g} {result['quote']}\n"
-        f"Estimated net return: {result['net_pct']:.3f}%\n\n"
-        "IMPORTANT: Trading fees are estimates. Withdrawal/network fees,\n"
-        "deposit status, transfer delays, minimums and account restrictions\n"
-        "are not included. Funds generally need to be pre-positioned on\n"
-        "both exchanges. Verify everything manually before trading.\n"
-        "READ-ONLY ALERT â no trade was placed."
+        f"Estimated fees: {result['fees']:.8g} {result['quote']}\n"
+        f"Estimated NET: {result['net']:.8g} {result['quote']}\n"
+        f"Estimated NET RETURN: {result['net_pct']:.3f}%\n\n"
+        "BEST VERIFIED INTER-EXCHANGE RESULT THIS SCAN.\n"
+        "Order-book depth checked on both exchanges.\n"
+        "Fees use published market rates where available;\n"
+        "otherwise the configured fallback estimate is used.\n"
+        "Withdrawal fees and transfer delays are excluded.\n"
+        "Funds must generally be pre-positioned on both exchanges.\n\n"
+        "READ-ONLY ALERT. NO TRADE PLACED."
     )
+
     if send_telegram(message):
         ALERT_TIMES[key] = now
-        STATE["alerts_sent"] += 1
+        STATE["inter_exchange_alerts"] += 1
+
+
+def alert_best_triangular(result):
+    key = (
+        "TRIANGULAR",
+        result["exchange"],
+        result["route"],
+    )
+
+    now = time.time()
+
+    if now - ALERT_TIMES.get(key, 0) < ALERT_COOLDOWN:
+        return
+
+    message = (
+        "MATU | BEST TRIANGULAR OPPORTUNITY\n\n"
+        f"EXCHANGE: {result['exchange']}\n"
+        f"ROUTE: {result['route']}\n\n"
+        f"Starting amount: {result['initial']:.8g} {result['start']}\n"
+        f"Final amount: {result['final']:.8g} {result['start']}\n"
+        f"Estimated NET: {result['net']:.8g} {result['start']}\n"
+        f"Estimated NET RETURN: {result['net_pct']:.3f}%\n\n"
+        "BEST VERIFIED TRIANGULAR RESULT THIS SCAN.\n"
+        "All three order books checked.\n"
+        "Trading fees deducted from each conversion.\n"
+        "Published market fees used where available;\n"
+        "otherwise the configured fallback estimate is used.\n\n"
+        "READ-ONLY ALERT. NO TRADE PLACED."
+    )
+
+    if send_telegram(message):
+        ALERT_TIMES[key] = now
+        STATE["triangular_alerts"] += 1
+
+
+# ============================================================
+# MAIN SCAN
+# ============================================================
+
+def scan_inter_exchange(rows):
+    candidates = find_inter_exchange_candidates(rows)
+    verified = []
+
+    for candidate in candidates:
+        if candidate["net_est_pct"] < MIN_NET_PROFIT_PCT:
+            break
+
+        result = verify_inter_exchange(candidate)
+
+        if result and result["net_pct"] >= MIN_NET_PROFIT_PCT:
+            verified.append(result)
+
+    verified.sort(
+        key=lambda x: x["net_pct"],
+        reverse=True
+    )
+
+    STATE["inter_exchange_verified"] = len(verified)
+
+    if verified:
+        alert_best_inter_exchange(verified[0])
+
+    return verified
+
+
+def scan_triangular(rows):
+    candidates = find_triangular_candidates(rows)
+    verified = []
+
+    for candidate in candidates:
+        if candidate["net_est_pct"] < MIN_NET_PROFIT_PCT:
+            break
+
+        result = verify_triangular(candidate)
+
+        if result and result["net_pct"] >= MIN_NET_PROFIT_PCT:
+            verified.append(result)
+
+    verified.sort(
+        key=lambda x: x["net_pct"],
+        reverse=True
+    )
+
+    STATE["triangular_verified"] = len(verified)
+
+    if verified:
+        alert_best_triangular(verified[0])
+
+    return verified
 
 
 def scan_once():
     if not SCAN_LOCK.acquire(blocking=False):
         return
+
     try:
+        STATE["inter_exchange_verified"] = 0
+        STATE["triangular_verified"] = 0
+
         rows = collect_tickers()
+
         if not rows:
-            log.warning("No usable ticker data this scan.")
+            log.warning("No usable ticker data.")
             STATE["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
             return
 
-        candidates = find_candidates(rows)
-        verified = 0
-        for candidate in candidates:
-            if candidate["net_est_pct"] < MIN_NET_PROFIT_PCT:
-                continue
-            result = verify_candidate(candidate)
-            if result and result["net_pct"] >= MIN_NET_PROFIT_PCT:
-                alert_opportunity(result)
-                verified += 1
+        inter_results = scan_inter_exchange(rows)
+        triangle_results = scan_triangular(rows)
 
-        STATE["verified_opportunities"] = verified
         STATE["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
         STATE["status"] = "running"
-        log.info("Scan complete: %s ticker rows, %s candidates, %s verified",
-                 len(rows), len(candidates), verified)
+
+        log.info(
+            "SCAN COMPLETE | Tickers: %s | "
+            "Inter candidates: %s | Inter verified: %s | "
+            "Triangle candidates: %s | Triangle verified: %s",
+            len(rows),
+            STATE["inter_exchange_candidates"],
+            len(inter_results),
+            STATE["triangular_candidates"],
+            len(triangle_results),
+        )
+
+        if not inter_results and not triangle_results:
+            log.info("No qualifying verified opportunities this scan.")
+
     except Exception:
         STATE["errors"] += 1
         log.exception("Scan cycle failed")
+
     finally:
         SCAN_LOCK.release()
 
 
+# ============================================================
+# BACKGROUND WORKER
+# ============================================================
+
 def scanner_loop():
     initialize_exchanges()
+
     if not EXCHANGES:
         STATE["status"] = "no_working_exchanges"
-        send_telegram("MATU WARNING: none of the selected exchange APIs passed testing.")
+        send_telegram(
+            "MATU WARNING: No selected exchange passed initialization."
+        )
         return
+
     STATE["status"] = "running"
+
     while not STOP_EVENT.is_set():
         started = time.time()
-        scan_once()
-        STOP_EVENT.wait(max(5, SCAN_INTERVAL - (time.time() - started)))
 
+        scan_once()
+
+        elapsed = time.time() - started
+        STOP_EVENT.wait(max(5, SCAN_INTERVAL - elapsed))
+
+
+# ============================================================
+# FLASK STATUS
+# ============================================================
 
 @app.route("/")
 def home():
@@ -430,6 +955,15 @@ def home():
         **STATE,
         "mode": "public_read_only",
         "automatic_trading": False,
+        "strategies": [
+            "inter_exchange",
+            "triangular",
+        ],
+        "notification_policy": {
+            "best_inter_exchange_per_scan": 1,
+            "best_triangular_per_scan": 1,
+            "minimum_net_profit_pct": MIN_NET_PROFIT_PCT,
+        },
         "exchange_api_tests": EXCHANGE_TESTS,
     })
 
@@ -448,10 +982,20 @@ def exchanges_status():
     })
 
 
+# ============================================================
+# START
+# ============================================================
+
 if __name__ == "__main__":
-    worker = threading.Thread(target=scanner_loop, daemon=True)
+    worker = threading.Thread(
+        target=scanner_loop,
+        daemon=True
+    )
     worker.start()
-    app.run(host="0.0.0.0",
-            port=int(os.getenv("PORT", "10000")),
-            use_reloader=False,
-            threaded=True)
+
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "10000")),
+        use_reloader=False,
+        threaded=True,
+    )
