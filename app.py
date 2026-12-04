@@ -1,4 +1,3 @@
-
 import os
 import time
 import asyncio
@@ -14,6 +13,7 @@ from flask import Flask, jsonify
 # ============================================================
 # MATU - TRIANGULAR ARBITRAGE ONLY
 # Five independent spot WebSocket scanners
+# 10-second route evaluation throttle
 # STRICT READ-ONLY: NO ORDERS, WITHDRAWALS OR TRANSFERS
 # ============================================================
 
@@ -32,6 +32,9 @@ CHAT_ID = (
 )
 
 MIN_NET_PROFIT_PCT = float(os.getenv("MIN_NET_PROFIT_PCT", "1.0"))
+ROUTE_SCAN_INTERVAL_SECONDS = max(
+    1, int(os.getenv("ROUTE_SCAN_INTERVAL_SECONDS", "10"))
+)
 ORDER_BOOK_LIMIT = max(5, min(100, int(os.getenv("ORDER_BOOK_LIMIT", "20"))))
 BOOK_MAX_AGE_SECONDS = max(5, int(os.getenv("BOOK_MAX_AGE_SECONDS", "20")))
 FEE_CACHE_SECONDS = max(300, int(os.getenv("FEE_CACHE_SECONDS", "3600")))
@@ -39,7 +42,6 @@ FEE_RETRY_SECONDS = 300
 ALERT_COOLDOWN = max(60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800")))
 ALERT_BATCH_SECONDS = 1.0
 
-# Limits are deliberately conservative to protect exchange connections.
 MAX_WS_SYMBOLS_DEFAULT = max(10, int(os.getenv("MAX_WS_SYMBOLS", "80")))
 MAX_ROUTES = max(100, int(os.getenv("MAX_ROUTES", "5000")))
 MAX_INFLIGHT_PER_EXCHANGE = max(
@@ -56,7 +58,6 @@ QUOTE_BUDGETS = {
     "NGN": float(os.getenv("BUDGET_NGN", "20000")),
 }
 
-# Per-exchange subscription limits.
 WS_LIMITS = {
     "bingx": 80,
     "gate": 100,
@@ -65,8 +66,8 @@ WS_LIMITS = {
     "mexc": 50,
 }
 
-# Credentials are optional for public market data.
-# Account-specific fee retrieval requires complete credentials.
+# Only these five exchanges are configured in the supplied source.
+# Public market data does not require API credentials.
 EXCHANGE_CONFIG = {
     "bingx": {
         "key": "BINGX_API_KEY",
@@ -113,7 +114,9 @@ STATE = {
     "fee_errors": 0,
     "websocket_errors": 0,
     "disabled_symbols": 0,
+    "route_scan_interval_seconds": ROUTE_SCAN_INTERVAL_SECONDS,
     "last_update": None,
+    "last_route_scan": None,
 }
 
 STOP_EVENT = threading.Event()
@@ -153,24 +156,19 @@ def send_telegram(message):
 
 def get_exchange_config(exchange_id):
     names = EXCHANGE_CONFIG[exchange_id]
-
     api_key = os.getenv(names["key"], "").strip()
     secret = os.getenv(names["secret"], "").strip()
 
     config = {
         "enableRateLimit": True,
         "timeout": 30000,
-        "options": {
-            "defaultType": "spot",
-        },
+        "options": {"defaultType": "spot"},
     }
 
-    # Public market data works without credentials.
     if not api_key and not secret:
         log.info("%s using public market-data access", exchange_id)
         return config
 
-    # Never use an incomplete credential pair.
     if not api_key or not secret:
         log.warning(
             "%s has incomplete credentials; using public access only",
@@ -183,7 +181,6 @@ def get_exchange_config(exchange_id):
 
     if exchange_id == "bitget":
         password = ""
-
         for env_name in names["password_names"]:
             password = os.getenv(env_name, "").strip()
             if password:
@@ -207,7 +204,6 @@ def get_exchange_config(exchange_id):
 
 def has_fee_credentials(exchange_id):
     names = EXCHANGE_CONFIG[exchange_id]
-
     key = os.getenv(names["key"], "").strip()
     secret = os.getenv(names["secret"], "").strip()
 
@@ -215,11 +211,10 @@ def has_fee_credentials(exchange_id):
         return False
 
     if exchange_id == "bitget":
-        password = any(
+        return any(
             os.getenv(name, "").strip()
             for name in names["password_names"]
         )
-        return password
 
     return True
 
@@ -229,12 +224,8 @@ def has_fee_credentials(exchange_id):
 # ============================================================
 
 def route_priority(route):
-    # Prefer routes involving commonly used liquid quote assets.
     preferred = {"USDT", "USDC", "BTC", "ETH", "USD"}
-    score = 0
-
-    if route["start"] in preferred:
-        score += 10
+    score = 10 if route["start"] in preferred else 0
 
     for edge in route["edges"]:
         if edge["source"] in preferred:
@@ -259,8 +250,7 @@ def build_triangular_routes(markets):
     }
 
     for symbol, market in eligible.items():
-        base = market["base"]
-        quote = market["quote"]
+        base, quote = market["base"], market["quote"]
 
         graph[quote].append({
             "symbol": symbol,
@@ -268,7 +258,6 @@ def build_triangular_routes(markets):
             "target": base,
             "side": "buy",
         })
-
         graph[base].append({
             "symbol": symbol,
             "source": base,
@@ -276,19 +265,16 @@ def build_triangular_routes(markets):
             "side": "sell",
         })
 
-    routes = []
-    seen = set()
+    routes, seen = [], set()
 
     for start in QUOTE_BUDGETS:
         for first in graph.get(start, []):
             middle = first["target"]
-
             if middle == start:
                 continue
 
             for second in graph.get(middle, []):
                 end = second["target"]
-
                 if end in (start, middle):
                     continue
 
@@ -298,7 +284,6 @@ def build_triangular_routes(markets):
 
                     edges = [first, second, third]
                     symbols = [edge["symbol"] for edge in edges]
-
                     if len(set(symbols)) != 3:
                         continue
 
@@ -309,12 +294,10 @@ def build_triangular_routes(markets):
                             for edge in edges
                         ),
                     )
-
                     if key in seen:
                         continue
 
                     seen.add(key)
-
                     routes.append({
                         "start": start,
                         "budget": QUOTE_BUDGETS[start],
@@ -327,10 +310,8 @@ def build_triangular_routes(markets):
 
 def select_routes_for_websocket(routes, exchange_id):
     limit = WS_LIMITS.get(exchange_id, MAX_WS_SYMBOLS_DEFAULT)
-    selected = []
-    symbols = set()
+    selected, symbols = [], set()
 
-    # Keep complete three-leg routes only.
     for route in routes:
         route_symbols = {edge["symbol"] for edge in route["edges"]}
         new_symbols = route_symbols - symbols
@@ -345,8 +326,7 @@ def select_routes_for_websocket(routes, exchange_id):
 
 
 # ============================================================
-# ACTUAL ACCOUNT TAKER FEES
-# NO ESTIMATED FEE FALLBACK
+# ACTUAL ACCOUNT TAKER FEES - NO ESTIMATED FALLBACK
 # ============================================================
 
 async def get_actual_fee(item, symbol):
@@ -355,7 +335,6 @@ async def get_actual_fee(item, symbol):
 
     now = time.monotonic()
     cached = item["fees"].get(symbol)
-
     if cached and now < cached["expires"]:
         return cached["taker"]
 
@@ -366,7 +345,6 @@ async def get_actual_fee(item, symbol):
 
     async with lock:
         cached = item["fees"].get(symbol)
-
         if cached and time.monotonic() < cached["expires"]:
             return cached["taker"]
 
@@ -378,7 +356,6 @@ async def get_actual_fee(item, symbol):
                 raise RuntimeError("Account taker fee was not returned")
 
             taker = float(taker)
-
             if not 0 <= taker < 0.1:
                 raise RuntimeError("Returned taker fee is outside valid range")
 
@@ -389,9 +366,7 @@ async def get_actual_fee(item, symbol):
 
             log.info(
                 "%s actual account fee: %s = %.5f%%",
-                item["id"],
-                symbol,
-                taker * 100,
+                item["id"], symbol, taker * 100,
             )
             return taker
 
@@ -400,12 +375,9 @@ async def get_actual_fee(item, symbol):
                 time.monotonic() + FEE_RETRY_SECONDS
             )
             STATE["fee_errors"] += 1
-
             log.warning(
                 "%s actual fee unavailable for %s: %s",
-                item["id"],
-                symbol,
-                str(exc)[:150],
+                item["id"], symbol, str(exc)[:150],
             )
             return None
 
@@ -415,14 +387,10 @@ async def get_actual_fee(item, symbol):
 # ============================================================
 
 def buy_from_book(asks, budget):
-    remaining = budget
-    acquired = 0.0
-    spent = 0.0
+    remaining, acquired, spent = budget, 0.0, 0.0
 
     for price, available in asks or []:
-        price = float(price)
-        available = float(available)
-
+        price, available = float(price), float(available)
         if price <= 0 or available <= 0:
             continue
 
@@ -441,13 +409,10 @@ def buy_from_book(asks, budget):
 
 
 def sell_into_book(bids, amount):
-    remaining = amount
-    proceeds = 0.0
+    remaining, proceeds = amount, 0.0
 
     for price, available in bids or []:
-        price = float(price)
-        available = float(available)
-
+        price, available = float(price), float(available)
         if price <= 0 or available <= 0:
             continue
 
@@ -471,7 +436,6 @@ def market_minimum_ok(market, amount, cost):
 
     if min_amount is not None and amount < float(min_amount):
         return False
-
     if min_cost is not None and cost < float(min_cost):
         return False
 
@@ -483,32 +447,26 @@ def estimate_gross(route, books):
 
     for edge in route["edges"]:
         entry = books.get(edge["symbol"])
-
         if not entry:
             return None
 
         book = entry["book"]
 
         if edge["side"] == "buy":
-            asks = book.get("asks") or []
-            if not asks:
+            levels = book.get("asks") or []
+            if not levels:
                 return None
-
-            price = float(asks[0][0])
+            price = float(levels[0][0])
             if price <= 0:
                 return None
-
             amount /= price
-
         else:
-            bids = book.get("bids") or []
-            if not bids:
+            levels = book.get("bids") or []
+            if not levels:
                 return None
-
-            price = float(bids[0][0])
+            price = float(levels[0][0])
             if price <= 0:
                 return None
-
             amount *= price
 
     return (amount / route["budget"] - 1) * 100
@@ -523,23 +481,18 @@ async def verify_route(item, route):
 
     for edge in route["edges"]:
         entry = item["books"].get(edge["symbol"])
-
         if not entry or now - entry["received"] > BOOK_MAX_AGE_SECONDS:
             return None
 
     gross = estimate_gross(route, item["books"])
-
     if gross is None or gross < MIN_NET_PROFIT_PCT:
         return None
 
     symbols = [edge["symbol"] for edge in route["edges"]]
-
     fees = await asyncio.gather(*[
-        get_actual_fee(item, symbol)
-        for symbol in symbols
+        get_actual_fee(item, symbol) for symbol in symbols
     ])
 
-    # Do not send an alert when even one actual fee is unavailable.
     if any(fee is None for fee in fees):
         return None
 
@@ -553,33 +506,20 @@ async def verify_route(item, route):
 
         if edge["side"] == "buy":
             result = buy_from_book(book.get("asks"), amount)
-
             if not result:
                 return None
-
             output, spent = result
-
             if not market_minimum_ok(market, output, spent):
                 return None
-
         else:
             output = sell_into_book(book.get("bids"), amount)
-
             if output is None:
                 return None
-
             if not market_minimum_ok(market, amount, output):
                 return None
 
-        # Applies the exchange's returned taker rate to the
-        # asset received by this conversion. Some exchanges or
-        # fee tiers may charge fees in a separate discount token.
         amount = output * (1 - fee)
-
-        fee_details.append({
-            "symbol": symbol,
-            "rate": fee,
-        })
+        fee_details.append({"symbol": symbol, "rate": fee})
 
         if amount <= 0:
             return None
@@ -613,7 +553,6 @@ async def verify_route(item, route):
 async def evaluate_route(item, route, route_key):
     try:
         result = await verify_route(item, route)
-
         if not result:
             return
 
@@ -627,9 +566,7 @@ async def evaluate_route(item, route, route_key):
 
     except Exception as exc:
         log.warning(
-            "%s verification error: %s",
-            item["id"],
-            str(exc)[:150],
+            "%s verification error: %s", item["id"], str(exc)[:150]
         )
     finally:
         item["inflight"].discard(route_key)
@@ -642,18 +579,15 @@ async def alert_dispatcher():
 
         for exchange_id in list(PENDING_BEST):
             since = PENDING_SINCE.get(exchange_id, now)
-
             if now - since < ALERT_BATCH_SECONDS:
                 continue
 
             result = PENDING_BEST.pop(exchange_id, None)
             PENDING_SINCE.pop(exchange_id, None)
-
             if not result:
                 continue
 
             alert_key = (exchange_id, result["route"])
-
             if now - ALERT_TIMES.get(alert_key, 0) < ALERT_COOLDOWN:
                 continue
 
@@ -680,19 +614,19 @@ async def alert_dispatcher():
             )
 
             sent = await asyncio.to_thread(send_telegram, message)
-
             if sent:
                 ALERT_TIMES[alert_key] = now
                 STATE["alerts_sent"] += 1
                 log.info(
                     "%s best triangle alert sent: %.4f%%",
-                    exchange_id,
-                    result["net_pct"],
+                    exchange_id, result["net_pct"],
                 )
 
 
 # ============================================================
 # WEBSOCKET SYMBOL MONITOR
+# WebSockets receive continuously. Each route is evaluated no
+# more than once per configured interval (10 seconds by default).
 # ============================================================
 
 async def watch_market(item, symbol):
@@ -717,6 +651,8 @@ async def watch_market(item, symbol):
             delay = 1
             unsupported_failures = 0
 
+            now = time.monotonic()
+
             for route in item["routes_by_symbol"].get(symbol, []):
                 route_key = tuple(
                     (edge["symbol"], edge["side"])
@@ -726,10 +662,20 @@ async def watch_market(item, symbol):
                 if route_key in item["inflight"]:
                     continue
 
+                last_check = item["route_last_eval"].get(route_key, 0)
+                if now - last_check < ROUTE_SCAN_INTERVAL_SECONDS:
+                    continue
+
                 if len(item["inflight"]) >= MAX_INFLIGHT_PER_EXCHANGE:
                     break
 
+                # Record before scheduling so simultaneous book updates
+                # cannot launch duplicate checks for the same route.
+                item["route_last_eval"][route_key] = now
                 item["inflight"].add(route_key)
+                STATE["last_route_scan"] = time.strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
 
                 asyncio.create_task(
                     evaluate_route(item, route, route_key)
@@ -742,7 +688,6 @@ async def watch_market(item, symbol):
             STATE["websocket_errors"] += 1
             error_text = str(exc).lower()
 
-            # HTX can reject pairs that do not support this channel.
             unsupported = (
                 "does not currently offer subscription service" in error_text
                 or "bad-request" in error_text
@@ -752,22 +697,18 @@ async def watch_market(item, symbol):
 
             if unsupported:
                 unsupported_failures += 1
-
                 if unsupported_failures >= 2:
                     item["disabled_symbols"].add(symbol)
                     STATE["disabled_symbols"] += 1
                     log.warning(
                         "%s disabling unsupported WebSocket symbol %s",
-                        item["id"],
-                        symbol,
+                        item["id"], symbol,
                     )
                     return
 
             log.warning(
                 "%s WebSocket %s: %s",
-                item["id"],
-                symbol,
-                str(exc)[:130],
+                item["id"], symbol, str(exc)[:130],
             )
 
             await asyncio.sleep(delay)
@@ -791,10 +732,8 @@ async def exchange_session(exchange_id):
             raise RuntimeError("CCXT Pro order-book WebSocket unavailable")
 
         markets, all_routes = build_triangular_routes(client.markets)
-
         routes, symbols = select_routes_for_websocket(
-            all_routes,
-            exchange_id,
+            all_routes, exchange_id
         )
 
         if not routes or not symbols:
@@ -803,7 +742,6 @@ async def exchange_session(exchange_id):
             )
 
         routes_by_symbol = defaultdict(list)
-
         for route in routes:
             for edge in route["edges"]:
                 routes_by_symbol[edge["symbol"]].append(route)
@@ -833,12 +771,12 @@ async def exchange_session(exchange_id):
             "fee_fail_until": {},
             "fee_locks": {},
             "inflight": set(),
+            "route_last_eval": {},
             "disabled_symbols": set(),
             "fee_access": fee_access,
         }
 
         EXCHANGES[exchange_id] = item
-
         EXCHANGE_TESTS[exchange_id] = {
             "status": "working",
             "spot_markets": len(markets),
@@ -848,25 +786,31 @@ async def exchange_session(exchange_id):
         }
 
         STATE["exchanges_working"] = len(EXCHANGES)
+        STATE["spot_markets"] = sum(
+            test.get("spot_markets", 0)
+            for test in EXCHANGE_TESTS.values()
+        )
+        STATE["triangular_routes"] = sum(
+            test.get("triangular_routes", 0)
+            for test in EXCHANGE_TESTS.values()
+        )
+        STATE["websocket_symbols"] = sum(
+            test.get("websocket_symbols", 0)
+            for test in EXCHANGE_TESTS.values()
+        )
 
         log.info(
             "%s READY | Spot markets: %s | Selected routes: %s | "
             "WebSocket symbols: %s | Actual fee access: %s",
-            exchange_id,
-            len(markets),
-            len(routes),
-            len(symbols),
-            fee_access,
+            exchange_id, len(markets), len(routes), len(symbols), fee_access,
         )
 
         await asyncio.gather(*[
-            watch_market(item, symbol)
-            for symbol in symbols
+            watch_market(item, symbol) for symbol in symbols
         ])
 
     finally:
         EXCHANGES.pop(exchange_id, None)
-
         try:
             await client.close()
         except Exception:
@@ -890,15 +834,14 @@ async def exchange_worker(exchange_id):
                 "reason": str(exc)[:200],
             }
 
+            STATE["exchanges_working"] = len(EXCHANGES)
             STATE["exchanges_failed"] = sum(
                 1 for value in EXCHANGE_TESTS.values()
                 if value.get("status") != "working"
             )
 
             log.error(
-                "%s session failed: %s",
-                exchange_id,
-                str(exc)[:180],
+                "%s session failed: %s", exchange_id, str(exc)[:180]
             )
 
             await asyncio.sleep(delay)
@@ -916,7 +859,6 @@ async def scanner_main():
         asyncio.create_task(exchange_worker(exchange_id))
         for exchange_id in EXCHANGE_CONFIG
     ]
-
     dispatcher = asyncio.create_task(alert_dispatcher())
     STATE["status"] = "running"
 
@@ -943,7 +885,6 @@ def start_scanner_once():
             return
 
         SCANNER_STARTED = True
-
         thread = threading.Thread(
             target=scanner_thread,
             daemon=True,
@@ -997,7 +938,6 @@ def exchanges_status():
 
 if __name__ == "__main__":
     start_scanner_once()
-
     app.run(
         host="0.0.0.0",
         port=int(os.getenv("PORT", "10000")),
