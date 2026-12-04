@@ -13,15 +13,15 @@ from flask import Flask, jsonify
 
 # ============================================================
 # MATU - TRIANGULAR ARBITRAGE ONLY
-# Five independent exchange WebSocket scanners
-# STRICT READ-ONLY: NO ORDERS, NO WITHDRAWALS, NO TRANSFERS
+# Five independent spot WebSocket scanners
+# STRICT READ-ONLY: NO ORDERS, WITHDRAWALS OR TRANSFERS
 # ============================================================
 
 app = Flask(__name__)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
 log = logging.getLogger("MATU")
 
@@ -31,31 +31,21 @@ CHAT_ID = (
     or os.getenv("CHAT_ID", "").strip()
 )
 
-MIN_NET_PROFIT_PCT = float(
-    os.getenv("MIN_NET_PROFIT_PCT", "1.0")
-)
-
-ORDER_BOOK_LIMIT = max(
-    5, min(100, int(os.getenv("ORDER_BOOK_LIMIT", "20")))
-)
-
-BOOK_MAX_AGE_SECONDS = max(
-    5, int(os.getenv("BOOK_MAX_AGE_SECONDS", "20"))
-)
-
-FEE_CACHE_SECONDS = max(
-    300, int(os.getenv("FEE_CACHE_SECONDS", "3600"))
-)
-
+MIN_NET_PROFIT_PCT = float(os.getenv("MIN_NET_PROFIT_PCT", "1.0"))
+ORDER_BOOK_LIMIT = max(5, min(100, int(os.getenv("ORDER_BOOK_LIMIT", "20"))))
+BOOK_MAX_AGE_SECONDS = max(5, int(os.getenv("BOOK_MAX_AGE_SECONDS", "20")))
+FEE_CACHE_SECONDS = max(300, int(os.getenv("FEE_CACHE_SECONDS", "3600")))
 FEE_RETRY_SECONDS = 300
-
-ALERT_COOLDOWN = max(
-    60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800"))
-)
-
+ALERT_COOLDOWN = max(60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800")))
 ALERT_BATCH_SECONDS = 1.0
 
-# Starting amounts used for simulation.
+# Limits are deliberately conservative to protect exchange connections.
+MAX_WS_SYMBOLS_DEFAULT = max(10, int(os.getenv("MAX_WS_SYMBOLS", "80")))
+MAX_ROUTES = max(100, int(os.getenv("MAX_ROUTES", "5000")))
+MAX_INFLIGHT_PER_EXCHANGE = max(
+    5, int(os.getenv("MAX_INFLIGHT_PER_EXCHANGE", "50"))
+)
+
 QUOTE_BUDGETS = {
     "USDT": float(os.getenv("BUDGET_USDT", "20")),
     "USDC": float(os.getenv("BUDGET_USDC", "20")),
@@ -66,6 +56,17 @@ QUOTE_BUDGETS = {
     "NGN": float(os.getenv("BUDGET_NGN", "20000")),
 }
 
+# Per-exchange subscription limits.
+WS_LIMITS = {
+    "bingx": 80,
+    "gate": 100,
+    "htx": 25,
+    "bitget": 80,
+    "mexc": 50,
+}
+
+# Credentials are optional for public market data.
+# Account-specific fee retrieval requires complete credentials.
 EXCHANGE_CONFIG = {
     "bingx": {
         "key": "BINGX_API_KEY",
@@ -82,7 +83,7 @@ EXCHANGE_CONFIG = {
     "bitget": {
         "key": "BITGET_API_KEY",
         "secret": "BITGET_SECRET",
-        "password": "BITGET_PASSPHRASE",
+        "password_names": ("BITGET_PASSWORD", "BITGET_PASSPHRASE"),
     },
     "mexc": {
         "key": "MEXC_API_KEY",
@@ -100,7 +101,7 @@ STATE = {
     "status": "starting",
     "strategy": "triangular_only",
     "automatic_trading": False,
-    "exchanges_tested": 5,
+    "exchanges_tested": len(EXCHANGE_CONFIG),
     "exchanges_working": 0,
     "exchanges_failed": 0,
     "spot_markets": 0,
@@ -111,10 +112,13 @@ STATE = {
     "alerts_sent": 0,
     "fee_errors": 0,
     "websocket_errors": 0,
+    "disabled_symbols": 0,
     "last_update": None,
 }
 
 STOP_EVENT = threading.Event()
+START_LOCK = threading.Lock()
+SCANNER_STARTED = False
 
 
 # ============================================================
@@ -123,7 +127,7 @@ STOP_EVENT = threading.Event()
 
 def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
-        log.info("Telegram not configured")
+        log.warning("Telegram is not configured.")
         return False
 
     try:
@@ -138,14 +142,13 @@ def send_telegram(message):
         )
         response.raise_for_status()
         return True
-
     except Exception as exc:
         log.error("Telegram error: %s", str(exc)[:180])
         return False
 
 
 # ============================================================
-# API CONFIGURATION
+# OPTIONAL AUTHENTICATION
 # ============================================================
 
 def get_exchange_config(exchange_id):
@@ -154,39 +157,93 @@ def get_exchange_config(exchange_id):
     api_key = os.getenv(names["key"], "").strip()
     secret = os.getenv(names["secret"], "").strip()
 
-    if not api_key or not secret:
-        raise RuntimeError(
-            f"{exchange_id}: API key or secret missing"
-        )
-
     config = {
-        "apiKey": api_key,
-        "secret": secret,
         "enableRateLimit": True,
-        "timeout": 20000,
+        "timeout": 30000,
         "options": {
             "defaultType": "spot",
         },
     }
 
+    # Public market data works without credentials.
+    if not api_key and not secret:
+        log.info("%s using public market-data access", exchange_id)
+        return config
+
+    # Never use an incomplete credential pair.
+    if not api_key or not secret:
+        log.warning(
+            "%s has incomplete credentials; using public access only",
+            exchange_id,
+        )
+        return config
+
+    config["apiKey"] = api_key
+    config["secret"] = secret
+
     if exchange_id == "bitget":
-        password = os.getenv(
-            names["password"], ""
-        ).strip()
+        password = ""
+
+        for env_name in names["password_names"]:
+            password = os.getenv(env_name, "").strip()
+            if password:
+                break
 
         if not password:
-            raise RuntimeError(
-                "Bitget API passphrase missing"
+            log.warning(
+                "Bitget passphrase missing; using public access only"
             )
+            return {
+                "enableRateLimit": True,
+                "timeout": 30000,
+                "options": {"defaultType": "spot"},
+            }
 
         config["password"] = password
 
+    log.info("%s authenticated read-only fee access configured", exchange_id)
     return config
+
+
+def has_fee_credentials(exchange_id):
+    names = EXCHANGE_CONFIG[exchange_id]
+
+    key = os.getenv(names["key"], "").strip()
+    secret = os.getenv(names["secret"], "").strip()
+
+    if not key or not secret:
+        return False
+
+    if exchange_id == "bitget":
+        password = any(
+            os.getenv(name, "").strip()
+            for name in names["password_names"]
+        )
+        return password
+
+    return True
 
 
 # ============================================================
 # TRIANGULAR ROUTE GENERATION
 # ============================================================
+
+def route_priority(route):
+    # Prefer routes involving commonly used liquid quote assets.
+    preferred = {"USDT", "USDC", "BTC", "ETH", "USD"}
+    score = 0
+
+    if route["start"] in preferred:
+        score += 10
+
+    for edge in route["edges"]:
+        if edge["source"] in preferred:
+            score += 2
+        if edge["target"] in preferred:
+            score += 2
+
+    return score
+
 
 def build_triangular_routes(markets):
     graph = defaultdict(list)
@@ -205,7 +262,6 @@ def build_triangular_routes(markets):
         base = market["base"]
         quote = market["quote"]
 
-        # Spend quote to buy base.
         graph[quote].append({
             "symbol": symbol,
             "source": quote,
@@ -213,7 +269,6 @@ def build_triangular_routes(markets):
             "side": "buy",
         })
 
-        # Sell base to receive quote.
         graph[base].append({
             "symbol": symbol,
             "source": base,
@@ -242,10 +297,7 @@ def build_triangular_routes(markets):
                         continue
 
                     edges = [first, second, third]
-
-                    symbols = [
-                        edge["symbol"] for edge in edges
-                    ]
+                    symbols = [edge["symbol"] for edge in edges]
 
                     if len(set(symbols)) != 3:
                         continue
@@ -253,9 +305,9 @@ def build_triangular_routes(markets):
                     key = (
                         start,
                         tuple(
-                            (e["symbol"], e["side"])
-                            for e in edges
-                        )
+                            (edge["symbol"], edge["side"])
+                            for edge in edges
+                        ),
                     )
 
                     if key in seen:
@@ -269,17 +321,39 @@ def build_triangular_routes(markets):
                         "edges": edges,
                     })
 
-    return eligible, routes
+    routes.sort(key=route_priority, reverse=True)
+    return eligible, routes[:MAX_ROUTES]
+
+
+def select_routes_for_websocket(routes, exchange_id):
+    limit = WS_LIMITS.get(exchange_id, MAX_WS_SYMBOLS_DEFAULT)
+    selected = []
+    symbols = set()
+
+    # Keep complete three-leg routes only.
+    for route in routes:
+        route_symbols = {edge["symbol"] for edge in route["edges"]}
+        new_symbols = route_symbols - symbols
+
+        if len(symbols) + len(new_symbols) > limit:
+            continue
+
+        selected.append(route)
+        symbols.update(route_symbols)
+
+    return selected, sorted(symbols)
 
 
 # ============================================================
-# ACTUAL ACCOUNT TRADING FEES
+# ACTUAL ACCOUNT TAKER FEES
 # NO ESTIMATED FEE FALLBACK
 # ============================================================
 
 async def get_actual_fee(item, symbol):
-    now = time.monotonic()
+    if not item["fee_access"]:
+        return None
 
+    now = time.monotonic()
     cached = item["fees"].get(symbol)
 
     if cached and now < cached["expires"]:
@@ -288,9 +362,7 @@ async def get_actual_fee(item, symbol):
     if now < item["fee_fail_until"].get(symbol, 0):
         return None
 
-    lock = item["fee_locks"].setdefault(
-        symbol, asyncio.Lock()
-    )
+    lock = item["fee_locks"].setdefault(symbol, asyncio.Lock())
 
     async with lock:
         cached = item["fees"].get(symbol)
@@ -299,24 +371,16 @@ async def get_actual_fee(item, symbol):
             return cached["taker"]
 
         try:
-            exchange = item["client"]
-
-            # Authenticated account-specific fee endpoint.
-            result = await exchange.fetch_trading_fee(symbol)
-
-            taker = result.get("taker")
+            result = await item["client"].fetch_trading_fee(symbol)
+            taker = result.get("taker") if result else None
 
             if taker is None:
-                raise RuntimeError(
-                    "Actual taker fee not returned"
-                )
+                raise RuntimeError("Account taker fee was not returned")
 
             taker = float(taker)
 
             if not 0 <= taker < 0.1:
-                raise RuntimeError(
-                    "Invalid taker fee returned"
-                )
+                raise RuntimeError("Returned taker fee is outside valid range")
 
             item["fees"][symbol] = {
                 "taker": taker,
@@ -324,28 +388,25 @@ async def get_actual_fee(item, symbol):
             }
 
             log.info(
-                "%s actual fee loaded: %s = %.5f%%",
+                "%s actual account fee: %s = %.5f%%",
                 item["id"],
                 symbol,
                 taker * 100,
             )
-
             return taker
 
         except Exception as exc:
             item["fee_fail_until"][symbol] = (
                 time.monotonic() + FEE_RETRY_SECONDS
             )
-
             STATE["fee_errors"] += 1
 
             log.warning(
-                "%s fee unavailable for %s: %s",
+                "%s actual fee unavailable for %s: %s",
                 item["id"],
                 symbol,
-                str(exc)[:160],
+                str(exc)[:150],
             )
-
             return None
 
 
@@ -366,7 +427,6 @@ def buy_from_book(asks, budget):
             continue
 
         cost = min(remaining, price * available)
-
         acquired += cost / price
         spent += cost
         remaining -= cost
@@ -374,10 +434,7 @@ def buy_from_book(asks, budget):
         if remaining <= max(1e-10, budget * 1e-8):
             break
 
-    if spent <= 0:
-        return None
-
-    if remaining > budget * 0.005:
+    if spent <= 0 or remaining > budget * 0.005:
         return None
 
     return acquired, spent
@@ -395,17 +452,13 @@ def sell_into_book(bids, amount):
             continue
 
         sold = min(remaining, available)
-
         proceeds += sold * price
         remaining -= sold
 
         if remaining <= max(1e-10, amount * 1e-8):
             break
 
-    if proceeds <= 0:
-        return None
-
-    if remaining > amount * 0.005:
+    if proceeds <= 0 or remaining > amount * 0.005:
         return None
 
     return proceeds
@@ -413,7 +466,6 @@ def sell_into_book(bids, amount):
 
 def market_minimum_ok(market, amount, cost):
     limits = market.get("limits") or {}
-
     min_amount = (limits.get("amount") or {}).get("min")
     min_cost = (limits.get("cost") or {}).get("min")
 
@@ -425,10 +477,6 @@ def market_minimum_ok(market, amount, cost):
 
     return True
 
-
-# ============================================================
-# QUICK GROSS PROFIT FILTER
-# ============================================================
 
 def estimate_gross(route, books):
     amount = route["budget"]
@@ -442,22 +490,22 @@ def estimate_gross(route, books):
         book = entry["book"]
 
         if edge["side"] == "buy":
-            if not book.get("asks"):
+            asks = book.get("asks") or []
+            if not asks:
                 return None
 
-            price = float(book["asks"][0][0])
-
+            price = float(asks[0][0])
             if price <= 0:
                 return None
 
             amount /= price
 
         else:
-            if not book.get("bids"):
+            bids = book.get("bids") or []
+            if not bids:
                 return None
 
-            price = float(book["bids"][0][0])
-
+            price = float(bids[0][0])
             if price <= 0:
                 return None
 
@@ -473,14 +521,10 @@ def estimate_gross(route, books):
 async def verify_route(item, route):
     now = time.monotonic()
 
-    # Every leg must have a recent live WebSocket book.
     for edge in route["edges"]:
         entry = item["books"].get(edge["symbol"])
 
-        if not entry:
-            return None
-
-        if now - entry["received"] > BOOK_MAX_AGE_SECONDS:
+        if not entry or now - entry["received"] > BOOK_MAX_AGE_SECONDS:
             return None
 
     gross = estimate_gross(route, item["books"])
@@ -488,16 +532,14 @@ async def verify_route(item, route):
     if gross is None or gross < MIN_NET_PROFIT_PCT:
         return None
 
-    symbols = [
-        edge["symbol"] for edge in route["edges"]
-    ]
+    symbols = [edge["symbol"] for edge in route["edges"]]
 
     fees = await asyncio.gather(*[
         get_actual_fee(item, symbol)
         for symbol in symbols
     ])
 
-    # If even one actual fee is unavailable, reject.
+    # Do not send an alert when even one actual fee is unavailable.
     if any(fee is None for fee in fees):
         return None
 
@@ -510,35 +552,28 @@ async def verify_route(item, route):
         book = item["books"][symbol]["book"]
 
         if edge["side"] == "buy":
-            result = buy_from_book(
-                book.get("asks"), amount
-            )
+            result = buy_from_book(book.get("asks"), amount)
 
             if not result:
                 return None
 
             output, spent = result
 
-            if not market_minimum_ok(
-                market, output, spent
-            ):
+            if not market_minimum_ok(market, output, spent):
                 return None
 
         else:
-            output = sell_into_book(
-                book.get("bids"), amount
-            )
+            output = sell_into_book(book.get("bids"), amount)
 
             if output is None:
                 return None
 
-            if not market_minimum_ok(
-                market, amount, output
-            ):
+            if not market_minimum_ok(market, amount, output):
                 return None
 
-        # Apply the actual taker rate to this conversion.
-        # Fee currency treatment is exchange-dependent.
+        # Applies the exchange's returned taker rate to the
+        # asset received by this conversion. Some exchanges or
+        # fee tiers may charge fees in a separate discount token.
         amount = output * (1 - fee)
 
         fee_details.append({
@@ -557,8 +592,7 @@ async def verify_route(item, route):
         return None
 
     route_text = " -> ".join(
-        [route["start"]]
-        + [edge["target"] for edge in route["edges"]]
+        [route["start"]] + [edge["target"] for edge in route["edges"]]
     )
 
     return {
@@ -573,7 +607,7 @@ async def verify_route(item, route):
 
 
 # ============================================================
-# BEST RESULT COLLECTION
+# BEST OPPORTUNITY COLLECTION
 # ============================================================
 
 async def evaluate_route(item, route, route_key):
@@ -584,24 +618,19 @@ async def evaluate_route(item, route, route_key):
             return
 
         STATE["verified_opportunities"] += 1
-
         exchange_id = item["id"]
         current = PENDING_BEST.get(exchange_id)
 
-        if (
-            current is None
-            or result["net_pct"] > current["net_pct"]
-        ):
+        if current is None or result["net_pct"] > current["net_pct"]:
             PENDING_BEST[exchange_id] = result
             PENDING_SINCE[exchange_id] = time.monotonic()
 
     except Exception as exc:
         log.warning(
-            "%s route verification error: %s",
+            "%s verification error: %s",
             item["id"],
-            str(exc)[:160],
+            str(exc)[:150],
         )
-
     finally:
         item["inflight"].discard(route_key)
 
@@ -609,10 +638,9 @@ async def evaluate_route(item, route, route_key):
 async def alert_dispatcher():
     while not STOP_EVENT.is_set():
         await asyncio.sleep(0.25)
-
         now = time.monotonic()
 
-        for exchange_id in list(PENDING_BEST.keys()):
+        for exchange_id in list(PENDING_BEST):
             since = PENDING_SINCE.get(exchange_id, now)
 
             if now - since < ALERT_BATCH_SECONDS:
@@ -624,17 +652,14 @@ async def alert_dispatcher():
             if not result:
                 continue
 
-            alert_key = (
-                exchange_id,
-                result["route"],
-            )
+            alert_key = (exchange_id, result["route"])
 
             if now - ALERT_TIMES.get(alert_key, 0) < ALERT_COOLDOWN:
                 continue
 
             fee_text = "\n".join(
-                f"{f['symbol']}: {f['rate'] * 100:.5f}%"
-                for f in result["fees"]
+                f"{fee['symbol']}: {fee['rate'] * 100:.5f}%"
+                for fee in result["fees"]
             )
 
             message = (
@@ -642,28 +667,23 @@ async def alert_dispatcher():
                 f"EXCHANGE: {exchange_id.upper()}\n"
                 f"ROUTE: {result['route']}\n\n"
                 f"Starting amount: {result['initial']:.8g}\n"
-                f"Final amount: {result['final']:.8g}\n"
-                f"NET RESULT: {result['net']:.8g}\n"
-                f"NET RETURN: {result['net_pct']:.4f}%\n\n"
-                "ACTUAL ACCOUNT TAKER RATES RETRIEVED:\n"
+                f"Simulated final amount: {result['final']:.8g}\n"
+                f"Simulated net result: {result['net']:.8g}\n"
+                f"Simulated net return: {result['net_pct']:.4f}%\n\n"
+                "ACCOUNT TAKER RATES RETRIEVED:\n"
                 f"{fee_text}\n\n"
-                "All three live order books checked.\n"
-                "Market minimums and available depth checked.\n"
-                "No estimated-fee fallback was used.\n\n"
-                "Fee currency treatment can differ by exchange; "
-                "the calculation deducts each rate from the "
-                "received asset.\n"
+                "Three live order books and available depth checked.\n"
+                "Market minimums checked. No estimated fee fallback.\n"
+                "Fee currency and exchange-specific fee deductions "
+                "may differ; this is a simulation, not a guaranteed fill.\n\n"
                 "READ-ONLY. NO TRADE PLACED."
             )
 
-            sent = await asyncio.to_thread(
-                send_telegram, message
-            )
+            sent = await asyncio.to_thread(send_telegram, message)
 
             if sent:
                 ALERT_TIMES[alert_key] = now
                 STATE["alerts_sent"] += 1
-
                 log.info(
                     "%s best triangle alert sent: %.4f%%",
                     exchange_id,
@@ -672,23 +692,19 @@ async def alert_dispatcher():
 
 
 # ============================================================
-# LIVE WEBSOCKET MARKET MONITOR
+# WEBSOCKET SYMBOL MONITOR
 # ============================================================
 
 async def watch_market(item, symbol):
     exchange = item["client"]
     delay = 1
+    unsupported_failures = 0
 
-    while not STOP_EVENT.is_set():
+    while not STOP_EVENT.is_set() and symbol not in item["disabled_symbols"]:
         try:
-            book = await exchange.watch_order_book(
-                symbol, ORDER_BOOK_LIMIT
-            )
+            book = await exchange.watch_order_book(symbol, ORDER_BOOK_LIMIT)
 
-            if not book:
-                continue
-
-            if not book.get("bids") or not book.get("asks"):
+            if not book or not book.get("bids") or not book.get("asks"):
                 continue
 
             item["books"][symbol] = {
@@ -697,13 +713,10 @@ async def watch_market(item, symbol):
             }
 
             STATE["live_book_updates"] += 1
-            STATE["last_update"] = time.strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-
+            STATE["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
             delay = 1
+            unsupported_failures = 0
 
-            # Recalculate only routes containing this market.
             for route in item["routes_by_symbol"].get(symbol, []):
                 route_key = tuple(
                     (edge["symbol"], edge["side"])
@@ -713,12 +726,13 @@ async def watch_market(item, symbol):
                 if route_key in item["inflight"]:
                     continue
 
+                if len(item["inflight"]) >= MAX_INFLIGHT_PER_EXCHANGE:
+                    break
+
                 item["inflight"].add(route_key)
 
                 asyncio.create_task(
-                    evaluate_route(
-                        item, route, route_key
-                    )
+                    evaluate_route(item, route, route_key)
                 )
 
         except asyncio.CancelledError:
@@ -726,12 +740,34 @@ async def watch_market(item, symbol):
 
         except Exception as exc:
             STATE["websocket_errors"] += 1
+            error_text = str(exc).lower()
+
+            # HTX can reject pairs that do not support this channel.
+            unsupported = (
+                "does not currently offer subscription service" in error_text
+                or "bad-request" in error_text
+                or "invalid symbol" in error_text
+                or "unsupported symbol" in error_text
+            )
+
+            if unsupported:
+                unsupported_failures += 1
+
+                if unsupported_failures >= 2:
+                    item["disabled_symbols"].add(symbol)
+                    STATE["disabled_symbols"] += 1
+                    log.warning(
+                        "%s disabling unsupported WebSocket symbol %s",
+                        item["id"],
+                        symbol,
+                    )
+                    return
 
             log.warning(
                 "%s WebSocket %s: %s",
                 item["id"],
                 symbol,
-                str(exc)[:140],
+                str(exc)[:130],
             )
 
             await asyncio.sleep(delay)
@@ -744,32 +780,26 @@ async def watch_market(item, symbol):
 
 async def exchange_session(exchange_id):
     config = get_exchange_config(exchange_id)
-
     exchange_class = getattr(ccxtpro, exchange_id)
     client = exchange_class(config)
 
     try:
         log.info("%s loading spot markets", exchange_id)
-
         await client.load_markets()
 
         if not client.has.get("watchOrderBook"):
-            raise RuntimeError(
-                "WebSocket order book unsupported"
-            )
+            raise RuntimeError("CCXT Pro order-book WebSocket unavailable")
 
-        if not client.has.get("fetchTradingFee"):
-            raise RuntimeError(
-                "Authenticated trading fee endpoint unsupported"
-            )
+        markets, all_routes = build_triangular_routes(client.markets)
 
-        markets, routes = build_triangular_routes(
-            client.markets
+        routes, symbols = select_routes_for_websocket(
+            all_routes,
+            exchange_id,
         )
 
-        if not routes:
+        if not routes or not symbols:
             raise RuntimeError(
-                "No eligible triangular routes"
+                "No triangular routes fit the WebSocket subscription limit"
             )
 
         routes_by_symbol = defaultdict(list)
@@ -778,7 +808,18 @@ async def exchange_session(exchange_id):
             for edge in route["edges"]:
                 routes_by_symbol[edge["symbol"]].append(route)
 
-        symbols = list(routes_by_symbol.keys())
+        fee_access = (
+            has_fee_credentials(exchange_id)
+            and bool(client.has.get("fetchTradingFee"))
+        )
+
+        if fee_access:
+            log.info("%s account fee retrieval enabled", exchange_id)
+        else:
+            log.warning(
+                "%s public scanning only; actual account fee retrieval unavailable",
+                exchange_id,
+            )
 
         item = {
             "id": exchange_id,
@@ -792,6 +833,8 @@ async def exchange_session(exchange_id):
             "fee_fail_until": {},
             "fee_locks": {},
             "inflight": set(),
+            "disabled_symbols": set(),
+            "fee_access": fee_access,
         }
 
         EXCHANGES[exchange_id] = item
@@ -801,21 +844,19 @@ async def exchange_session(exchange_id):
             "spot_markets": len(markets),
             "triangular_routes": len(routes),
             "websocket_symbols": len(symbols),
-            "actual_fee_method": "fetchTradingFee",
+            "actual_fee_access": fee_access,
         }
 
         STATE["exchanges_working"] = len(EXCHANGES)
-        STATE["spot_markets"] += len(markets)
-        STATE["triangular_routes"] += len(routes)
-        STATE["websocket_symbols"] += len(symbols)
 
         log.info(
-            "%s READY | Markets: %s | Routes: %s | "
-            "WebSocket symbols: %s",
+            "%s READY | Spot markets: %s | Selected routes: %s | "
+            "WebSocket symbols: %s | Actual fee access: %s",
             exchange_id,
             len(markets),
             len(routes),
             len(symbols),
+            fee_access,
         )
 
         await asyncio.gather(*[
@@ -833,9 +874,12 @@ async def exchange_session(exchange_id):
 
 
 async def exchange_worker(exchange_id):
+    delay = 10
+
     while not STOP_EVENT.is_set():
         try:
             await exchange_session(exchange_id)
+            delay = 10
 
         except asyncio.CancelledError:
             raise
@@ -846,53 +890,77 @@ async def exchange_worker(exchange_id):
                 "reason": str(exc)[:200],
             }
 
+            STATE["exchanges_failed"] = sum(
+                1 for value in EXCHANGE_TESTS.values()
+                if value.get("status") != "working"
+            )
+
             log.error(
                 "%s session failed: %s",
                 exchange_id,
-                str(exc)[:200],
+                str(exc)[:180],
             )
 
-            await asyncio.sleep(10)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
 
 
 # ============================================================
-# MAIN ASYNC SCANNER
+# MAIN SCANNER
 # ============================================================
 
 async def scanner_main():
     STATE["status"] = "connecting"
 
     workers = [
-        asyncio.create_task(
-            exchange_worker(exchange_id)
-        )
+        asyncio.create_task(exchange_worker(exchange_id))
         for exchange_id in EXCHANGE_CONFIG
     ]
 
-    dispatcher = asyncio.create_task(
-        alert_dispatcher()
-    )
-
+    dispatcher = asyncio.create_task(alert_dispatcher())
     STATE["status"] = "running"
 
-    await asyncio.gather(
-        dispatcher,
-        *workers,
-    )
+    try:
+        await asyncio.gather(dispatcher, *workers)
+    finally:
+        for task in workers + [dispatcher]:
+            task.cancel()
 
 
 def scanner_thread():
     try:
         asyncio.run(scanner_main())
-
     except Exception:
         STATE["status"] = "scanner_error"
         log.exception("MATU scanner stopped")
 
 
+def start_scanner_once():
+    global SCANNER_STARTED
+
+    with START_LOCK:
+        if SCANNER_STARTED:
+            return
+
+        SCANNER_STARTED = True
+
+        thread = threading.Thread(
+            target=scanner_thread,
+            daemon=True,
+            name="MATU-scanner",
+        )
+        thread.start()
+        log.info("MATU background scanner started")
+
+
 # ============================================================
 # FLASK STATUS
 # ============================================================
+
+@app.before_request
+def ensure_scanner_started():
+    start_scanner_once()
+
 
 @app.route("/")
 def home():
@@ -903,8 +971,8 @@ def home():
         "automatic_trading": False,
         "strategy": "triangular_arbitrage_only",
         "exchanges": list(EXCHANGE_CONFIG.keys()),
-        "fee_policy": "authenticated_actual_taker_fee_only",
-        "market_data": "independent_websocket_order_books",
+        "fee_policy": "actual_account_fee_only_no_estimated_fallback",
+        "market_data": "spot_websocket_order_books",
         "exchange_api_tests": EXCHANGE_TESTS,
     })
 
@@ -923,15 +991,12 @@ def exchanges_status():
 
 
 # ============================================================
-# START
+# LOCAL START
+# Render should use one Gunicorn worker.
 # ============================================================
 
 if __name__ == "__main__":
-    worker = threading.Thread(
-        target=scanner_thread,
-        daemon=True,
-    )
-    worker.start()
+    start_scanner_once()
 
     app.run(
         host="0.0.0.0",
