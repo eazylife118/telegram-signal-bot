@@ -1,5 +1,6 @@
 
-ccxt>=4.5.96,<5
-Flask>=3.0,<4
-requests>=2.31,<3
-gunicorn>=22,<24
+ccxt
+flask
+requests
+protobuf==5.29.5
+gunicorn
