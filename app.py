@@ -85,10 +85,14 @@ EXCHANGE_CONFIG = {
     },
 }
 
+# Reduced WebSocket symbol limits to control subscriptions.
 WS_LIMITS = {
-    "bingx": 80,
-    "bitget": 80,
+    "bingx": 44,
+    "bitget": 40,
 }
+
+# Bitget subscriptions are started gradually.
+BITGET_SUBSCRIPTION_DELAY = 0.3
 
 QUOTE_BUDGETS = {
     "USDT": float(os.getenv("BUDGET_USDT", "20")),
@@ -948,6 +952,33 @@ async def watch_market(item, symbol):
 
 
 # ============================================================
+# STAGGERED WEBSOCKET SUBSCRIPTION STARTUP
+# ============================================================
+
+async def start_market_watchers(item, symbols):
+    exchange_id = item["id"]
+
+    async def start_one(index, symbol):
+        if exchange_id == "bitget":
+            await asyncio.sleep(
+                index * BITGET_SUBSCRIPTION_DELAY
+            )
+
+        await watch_market(item, symbol)
+
+    log.info(
+        "%s starting %s WebSocket market watchers",
+        exchange_id,
+        len(symbols),
+    )
+
+    await asyncio.gather(*[
+        start_one(index, symbol)
+        for index, symbol in enumerate(symbols)
+    ])
+
+
+# ============================================================
 # EXCHANGE SESSION
 # ============================================================
 
@@ -1074,10 +1105,8 @@ async def exchange_session(exchange_id):
             fee_access,
         )
 
-        await asyncio.gather(*[
-            watch_market(item, symbol)
-            for symbol in symbols
-        ])
+        # Bitget subscriptions now start gradually.
+        await start_market_watchers(item, symbols)
 
     finally:
 
