@@ -10,8 +10,7 @@ import requests
 from flask import Flask, jsonify
 
 # ============================================================
-# MATU - BITGET TRIANGULAR ARBITRAGE TESTER
-# DYNAMIC STARTING ASSET | USDT-EQUIVALENT STARTING CAPITAL
+# MATU - BITGET TRIANGULAR ARBITRAGE VALIDATION SCANNER
 # STAGE 1: USDT, BTC, ETH, SOL
 # READ-ONLY: NEVER PLACES ORDERS OR MOVES FUNDS
 # ============================================================
@@ -31,8 +30,12 @@ MIN_NET_PROFIT_PCT = float(os.getenv("MIN_NET_PROFIT_PCT", "0.10"))
 SEND_CYCLE_REPORTS = os.getenv("SEND_CYCLE_REPORTS", "true").lower() == "true"
 PORT = int(os.getenv("PORT", "10000"))
 
-# Stage 1 only. Expand this list to all eligible coins after this stage is validated.
+# Stage 1 only. Expand after this stage has been validated.
 ASSETS = {"USDT", "BTC", "ETH", "SOL"}
+
+# Telegram messages are kept below Telegram's 4096-character message limit.
+TELEGRAM_CHUNK_SIZE = 3800
+EPSILON = 1e-12
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -54,6 +57,7 @@ state = {
     "routes": [],
     "best_opportunity": None,
     "last_error": None,
+    "telegram_last_delivery": None,
 }
 
 exchange = None
@@ -73,23 +77,48 @@ def send_telegram(message):
     token = os.getenv("BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID")
     if not token or not chat_id:
-        log.info("Telegram not configured; report kept in MATU status.")
+        log.warning("Telegram not configured: set BOT_TOKEN and TELEGRAM_CHAT_ID (or CHAT_ID).")
         return False
     try:
         response = telegram_session.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            data={"chat_id": chat_id, "text": message},
-            timeout=12,
+            data={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
+            timeout=15,
         )
         response.raise_for_status()
         result = response.json()
         if not result.get("ok"):
-            log.warning("Telegram API did not confirm message delivery.")
+            log.warning("Telegram API did not confirm message delivery: %s", result)
             return False
         return True
     except Exception as exc:
         log.warning("Telegram send failed: %s", exc)
         return False
+
+
+def send_telegram_report(lines):
+    """Send a complete report in ordered chunks to avoid Telegram's size limit."""
+    chunks = []
+    current = ""
+    for line in lines:
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > TELEGRAM_CHUNK_SIZE and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+
+    success = True
+    total = len(chunks)
+    for index, chunk in enumerate(chunks, 1):
+        prefix = f"MATU REPORT PART {index}/{total}\n" if total > 1 else ""
+        if not send_telegram(prefix + chunk):
+            success = False
+        if index < total:
+            time.sleep(0.25)
+    return success
 
 
 def create_exchange():
@@ -107,13 +136,13 @@ def create_exchange():
     else:
         log.warning(
             "Bitget credentials incomplete. Public market data may work, "
-            "but fees will remain UNVERIFIED and routes will not be approved."
+            "but account-specific fees will remain UNVERIFIED."
         )
     return ccxt.bitget(config)
 
 
 def symbol_for_conversion(source, target):
-    """Return the active market symbol used to convert source into target."""
+    """Return active market symbol used to convert source into target."""
     direct = f"{target}/{source}"  # source is quote; buy target base
     inverse = f"{source}/{target}"  # source is base; sell into target quote
     if direct in market_symbols:
@@ -135,9 +164,7 @@ def discover_routes():
         ):
             continue
         for order in permutations((a, b, c), 3):
-            route = [order[0], order[1], order[2], order[0]]
-            discovered.append(route)
-    # Keep deterministic order and remove any duplicate route definitions.
+            discovered.append([order[0], order[1], order[2], order[0]])
     unique = {tuple(route): route for route in discovered}
     return [unique[key] for key in sorted(unique)]
 
@@ -173,7 +200,7 @@ def required_symbols_for_routes():
 
 
 def valuation_symbols():
-    """Markets used only to size each starting asset at START_CAPITAL_USDT."""
+    """Markets used only to value each starting asset at START_CAPITAL_USDT."""
     symbols = set()
     for asset in ASSETS:
         if asset == "USDT":
@@ -188,9 +215,11 @@ def refresh_fees(force=False):
     global fees, fee_status, last_fee_refresh
     now = time.time()
     required = required_symbols_for_routes()
-    interval = FEE_REFRESH_SECONDS if required and all(
-        fee_status.get(symbol) == "VERIFIED" for symbol in required
-    ) else FEE_RETRY_SECONDS
+    interval = (
+        FEE_REFRESH_SECONDS
+        if required and all(fee_status.get(s) == "VERIFIED" for s in required)
+        else FEE_RETRY_SECONDS
+    )
     if not force and now - last_fee_refresh < interval:
         return
     for symbol in required:
@@ -226,62 +255,161 @@ def timestamp_age_ms(timestamp):
 
 def get_book(symbol):
     book = exchange.fetch_order_book(symbol, limit=ORDER_BOOK_LIMIT)
-    age = timestamp_age_ms(book.get("timestamp"))
-    return book, age
+    return book, timestamp_age_ms(book.get("timestamp"))
+
+
+def market_constraints(symbol):
+    """Read Bitget/CCXT amount and quote-cost limits without inventing missing limits."""
+    market = exchange.market(symbol)
+    limits = market.get("limits") or {}
+    amount_limits = limits.get("amount") or {}
+    cost_limits = limits.get("cost") or {}
+    return {
+        "market": market,
+        "min_amount": amount_limits.get("min"),
+        "min_cost": cost_limits.get("min"),
+        "active_spot": market.get("spot") is True and market.get("active") is True,
+    }
+
+
+def format_order_amount(symbol, amount):
+    """Use CCXT's exchange-specific amount precision formatter."""
+    if amount <= 0:
+        raise ValueError("Order amount is not positive")
+    formatted_text = exchange.amount_to_precision(symbol, amount)
+    formatted = float(formatted_text)
+    if formatted <= 0:
+        raise ValueError("Amount becomes zero at Bitget amount precision")
+    # Precision formatting must never increase the amount beyond available funds.
+    if formatted > amount * (1.0 + 1e-12):
+        raise ValueError("Precision-formatted amount exceeds available amount")
+    return formatted, formatted_text
+
+
+def check_minimums(symbol, order_amount, quote_notional):
+    info = market_constraints(symbol)
+    if not info["active_spot"]:
+        raise ValueError(f"{symbol} is not an active Spot market")
+
+    min_amount = info["min_amount"]
+    min_cost = info["min_cost"]
+    if min_amount is not None and order_amount + EPSILON < float(min_amount):
+        raise ValueError(
+            f"Below minimum quantity: {order_amount:.12g} < {float(min_amount):.12g}"
+        )
+    if min_cost is not None and quote_notional + EPSILON < float(min_cost):
+        raise ValueError(
+            f"Below minimum order value: {quote_notional:.12g} < {float(min_cost):.12g}"
+        )
+
+    return {
+        "minimum_quantity_status": "PASS" if min_amount is not None else "NOT_PROVIDED",
+        "minimum_quantity": min_amount,
+        "minimum_order_value_status": "PASS" if min_cost is not None else "NOT_PROVIDED",
+        "minimum_order_value": min_cost,
+        "quantity_precision_status": "PASS",
+    }
+
+
+def consume_bids(base_amount, bids):
+    remaining = base_amount
+    quote_received = 0.0
+    filled_base = 0.0
+    for price, quantity in bids:
+        price, quantity = float(price), float(quantity)
+        if price <= 0 or quantity <= 0:
+            continue
+        take = min(remaining, quantity)
+        quote_received += take * price
+        filled_base += take
+        remaining -= take
+        if remaining <= max(EPSILON, base_amount * 1e-10):
+            break
+    if remaining > max(EPSILON, base_amount * 1e-10):
+        raise ValueError("Insufficient bid depth for precision-adjusted full quantity")
+    return quote_received, filled_base
+
+
+def consume_asks_for_base(base_amount, asks):
+    remaining = base_amount
+    quote_spent = 0.0
+    filled_base = 0.0
+    for price, quantity in asks:
+        price, quantity = float(price), float(quantity)
+        if price <= 0 or quantity <= 0:
+            continue
+        take = min(remaining, quantity)
+        quote_spent += take * price
+        filled_base += take
+        remaining -= take
+        if remaining <= max(EPSILON, base_amount * 1e-10):
+            break
+    if remaining > max(EPSILON, base_amount * 1e-10):
+        raise ValueError("Insufficient ask depth for precision-adjusted full quantity")
+    return quote_spent, filled_base
 
 
 def convert_with_book(amount_in, source, target, symbol, book, fee_rate):
     """
-    Convert the complete input amount through one order book.
-    Fees are conservatively deducted from the received asset on every leg.
-    Returns conversion details or raises ValueError.
+    Simulate a precision-adjusted Spot market order using the live book.
+    Fees are conservatively deducted from the received asset. Bitget account
+    fee-token/discount settings can alter the actual fee currency; this scanner
+    does not assume a BGB discount or claim to read account fee-deduction mode.
     """
-    market = exchange.market(symbol)
+    info = market_constraints(symbol)
+    market = info["market"]
     base, quote = market["base"], market["quote"]
+    if not info["active_spot"]:
+        raise ValueError(f"{symbol} is not an active Spot market")
 
     if source == base and target == quote:
-        levels = book.get("bids") or []
-        if not levels:
+        # Selling: order amount is the base quantity being sold.
+        order_amount, precision_text = format_order_amount(symbol, amount_in)
+        bids = book.get("bids") or []
+        if not bids:
             raise ValueError("No bid levels")
-        remaining = amount_in
-        gross_out = 0.0
-        filled = 0.0
-        best_price = float(levels[0][0])
-        for price, quantity in levels:
-            price, quantity = float(price), float(quantity)
-            take = min(remaining, quantity)
-            gross_out += take * price
-            filled += take
-            remaining -= take
-            if remaining <= max(1e-12, amount_in * 1e-10):
-                break
-        if remaining > max(1e-12, amount_in * 1e-10):
-            raise ValueError("Insufficient bid depth for full input")
-        average_price = gross_out / filled
-        slippage_pct = max(0.0, (best_price - average_price) / best_price * 100)
-        gross_received = gross_out
+        gross_received, filled = consume_bids(order_amount, bids)
+        if filled <= 0:
+            raise ValueError("No base quantity filled")
+        average_price = gross_received / filled
+        best_price = float(bids[0][0])
+        slippage_pct = max(0.0, (best_price - average_price) / best_price * 100.0)
+        quote_notional = gross_received
+        rounding_remainder = max(0.0, amount_in - order_amount)
 
     elif source == quote and target == base:
-        levels = book.get("asks") or []
-        if not levels:
+        # Buying: derive affordable base quantity, round it down to Bitget
+        # precision, then recalculate the exact quote cost for that quantity.
+        asks = book.get("asks") or []
+        if not asks:
             raise ValueError("No ask levels")
-        remaining = amount_in
-        gross_received = 0.0
-        spent = 0.0
-        best_price = float(levels[0][0])
-        for price, quantity in levels:
+
+        remaining_quote = amount_in
+        estimated_base = 0.0
+        for price, quantity in asks:
             price, quantity = float(price), float(quantity)
+            if price <= 0 or quantity <= 0:
+                continue
             level_cost = price * quantity
-            take_cost = min(remaining, level_cost)
-            gross_received += take_cost / price
-            spent += take_cost
-            remaining -= take_cost
-            if remaining <= max(1e-12, amount_in * 1e-10):
+            take_cost = min(remaining_quote, level_cost)
+            estimated_base += take_cost / price
+            remaining_quote -= take_cost
+            if remaining_quote <= max(EPSILON, amount_in * 1e-10):
                 break
-        if remaining > max(1e-12, amount_in * 1e-10):
-            raise ValueError("Insufficient ask depth for full input")
-        average_price = spent / gross_received
-        slippage_pct = max(0.0, (average_price - best_price) / best_price * 100)
+        if remaining_quote > max(EPSILON, amount_in * 1e-10):
+            raise ValueError("Insufficient ask depth for full quote input")
+
+        order_amount, precision_text = format_order_amount(symbol, estimated_base)
+        quote_notional, filled = consume_asks_for_base(order_amount, asks)
+        if quote_notional > amount_in * (1.0 + 1e-10):
+            raise ValueError("Precision-adjusted buy exceeds available quote balance")
+        if filled <= 0:
+            raise ValueError("No base quantity filled")
+        average_price = quote_notional / filled
+        best_price = float(asks[0][0])
+        slippage_pct = max(0.0, (average_price - best_price) / best_price * 100.0)
+        gross_received = filled
+        rounding_remainder = max(0.0, amount_in - quote_notional)
 
     else:
         raise ValueError(f"Pair {symbol} cannot convert {source} to {target}")
@@ -292,27 +420,32 @@ def convert_with_book(amount_in, source, target, symbol, book, fee_rate):
             f"{MAX_DEPTH_SLIPPAGE_PCT:.4f}%"
         )
 
+    minimums = check_minimums(symbol, order_amount, quote_notional)
     net_received = gross_received * (1.0 - fee_rate)
+
     return {
         "symbol": symbol,
         "from": source,
         "to": target,
         "input": amount_in,
+        "order_amount": order_amount,
+        "precision_formatted_amount": precision_text,
         "gross_output": gross_received,
         "fee_rate": fee_rate,
+        "fee_assumption": "deducted_from_received_asset",
+        "estimated_fee_amount": gross_received * fee_rate,
         "net_output": net_received,
+        "quote_notional": quote_notional,
+        "rounding_or_unspent_remainder": rounding_remainder,
         "average_price": average_price,
         "slippage_pct": slippage_pct,
+        **minimums,
+        "leg_validation": "PASS",
     }
 
 
 def starting_amount_for_asset(asset, books):
-    """Size the route's starting quantity to approximately START_CAPITAL_USDT.
-
-    The midpoint of a fresh asset/USDT order book is used only as a neutral
-    valuation reference. It is not an extra simulated trade and no extra fee
-    is charged for this sizing calculation.
-    """
+    """Value each starting asset at the same USDT-equivalent capital."""
     if asset == "USDT":
         return START_CAPITAL_USDT, START_CAPITAL_USDT
 
@@ -330,13 +463,11 @@ def starting_amount_for_asset(asset, books):
 
     market = exchange.market(symbol)
     base, quote = market["base"], market["quote"]
-    bids = book.get("bids") or []
-    asks = book.get("asks") or []
+    bids, asks = book.get("bids") or [], book.get("asks") or []
     if not bids or not asks:
         raise ValueError(f"Empty valuation order book for {symbol}")
 
-    best_bid = float(bids[0][0])
-    best_ask = float(asks[0][0])
+    best_bid, best_ask = float(bids[0][0]), float(asks[0][0])
     if best_bid <= 0 or best_ask <= 0 or best_bid > best_ask:
         raise ValueError(f"Invalid valuation prices for {symbol}")
     midpoint = (best_bid + best_ask) / 2.0
@@ -347,17 +478,15 @@ def starting_amount_for_asset(asset, books):
         usdt_per_asset = 1.0 / midpoint
     else:
         raise ValueError(f"{symbol} is not a valid {asset}/USDT valuation pair")
-
     if usdt_per_asset <= 0:
         raise ValueError(f"Invalid USDT valuation for {asset}")
-
     return START_CAPITAL_USDT / usdt_per_asset, usdt_per_asset
 
 
 def evaluate_route(route, books, start_amount, start_value_usdt, start_price_usdt):
     amount = start_amount
     legs = []
-    for source, target in zip(route, route[1:]):
+    for leg_number, (source, target) in enumerate(zip(route, route[1:]), 1):
         symbol = symbol_for_conversion(source, target)
         if not symbol:
             raise ValueError(f"Missing active Spot pair for {source} to {target}")
@@ -370,15 +499,25 @@ def evaluate_route(route, books, start_amount, start_value_usdt, start_price_usd
             raise ValueError(f"Exchange timestamp unavailable for {symbol}")
         if age > MAX_DATA_AGE_SECONDS:
             raise ValueError(f"Stale order book for {symbol}: {age:.2f}s")
+
         leg = convert_with_book(amount, source, target, symbol, book, fees[symbol])
+        leg["leg_number"] = leg_number
         leg["order_book_age_seconds"] = round(age, 3)
+        leg["order_book_freshness_status"] = "PASS"
+        leg["fee_verification_status"] = "PASS"
         legs.append(leg)
         amount = leg["net_output"]
 
     profit_asset = amount - start_amount
-    profit_pct = profit_asset / start_amount * 100
+    profit_pct = profit_asset / start_amount * 100.0
     profit_usdt_estimate = profit_asset * start_price_usdt
     final_value_usdt_estimate = amount * start_price_usdt
+    all_legs_pass = len(legs) == 3 and all(
+        leg["leg_validation"] == "PASS"
+        and leg["fee_verification_status"] == "PASS"
+        and leg["order_book_freshness_status"] == "PASS"
+        for leg in legs
+    )
     return {
         "route": " -> ".join(route),
         "starting_asset": route[0],
@@ -391,8 +530,110 @@ def evaluate_route(route, books, start_amount, start_value_usdt, start_price_usd
         "net_profit_usdt_estimate": profit_usdt_estimate,
         "net_profit_pct": profit_pct,
         "legs": legs,
-        "status": "PROFITABLE" if profit_pct >= MIN_NET_PROFIT_PCT else "NOT_PROFITABLE",
+        "all_three_legs_validated": all_legs_pass,
+        "status": (
+            "PROFITABLE"
+            if all_legs_pass and profit_pct >= MIN_NET_PROFIT_PCT
+            else "NOT_PROFITABLE"
+        ),
     }
+
+
+def build_report(snapshot):
+    cycle = snapshot["cycle"]
+    lines = [
+        "MATU - BITGET TRIANGULAR ARBITRAGE VALIDATION",
+        f"Cycle: #{cycle}",
+        f"Time UTC: {snapshot['scan_time_utc']}",
+        f"Mode: READ-ONLY - NO ORDERS OR FUND MOVEMENT",
+        f"Scan interval: {SCAN_INTERVAL}s",
+        f"Assets: {', '.join(snapshot['assets'])}",
+        f"Active Spot markets: {snapshot['eligible_spot_markets']}",
+        f"Triangles discovered: {snapshot['triangles_discovered']}",
+        f"Directed routes tested: {snapshot['directed_routes_tested']}",
+        f"Starting capital per route: {START_CAPITAL_USDT:.4f} USDT equivalent",
+        f"Profitable routes above threshold ({MIN_NET_PROFIT_PCT:.4f}%): {snapshot['profitable_routes']}",
+        f"Routes passing all three leg validations: {snapshot['fully_validated_routes']}",
+        "",
+        "STARTING AMOUNTS (MIDPOINT VALUATION):",
+    ]
+    for asset in sorted(ASSETS):
+        if asset in snapshot["starting_amounts"]:
+            lines.append(
+                f"{asset}: {snapshot['starting_amounts'][asset]:.12g} "
+                f"(~{START_CAPITAL_USDT:.4f} USDT)"
+            )
+        else:
+            lines.append(
+                f"{asset}: UNAVAILABLE - "
+                f"{snapshot['starting_amount_errors'].get(asset, 'unknown')}"
+            )
+
+    lines.extend(["", "PAIR CHECKS:"])
+    for symbol, result in sorted(snapshot["markets"].items()):
+        lines.append(
+            f"{symbol} | market={result.get('market_status')} "
+            f"| book={result.get('order_book_status', 'FAIL')} "
+            f"| age={result.get('order_book_age_seconds', 'N/A')}s "
+            f"| fee={result.get('fee_status')} "
+            f"| taker={result.get('taker_fee', 'N/A')}"
+        )
+        if result.get("error"):
+            lines.append(f"  ERROR: {result['error']}")
+
+    lines.extend(["", "ROUTE AND THREE-LEG VALIDATION DETAILS:"])
+    for item in snapshot["routes"]:
+        lines.append("")
+        if item.get("status") == "REJECTED":
+            lines.append(f"{item['route']} | REJECTED")
+            lines.append(f"Reason: {item.get('reason', 'Unknown')}")
+            continue
+
+        lines.append(
+            f"{item['route']} | {item['status']} "
+            f"| Net={item['net_profit_pct']:.5f}% "
+            f"| Profit={item['net_profit_asset']:.12g} {item['starting_asset']} "
+            f"(~{item['net_profit_usdt_estimate']:.8f} USDT)"
+        )
+        for leg in item["legs"]:
+            lines.append(
+                f"  LEG {leg['leg_number']}: {leg['from']}->{leg['to']} "
+                f"| {leg['symbol']} | fee={leg['fee_rate'] * 100:.4f}% "
+                f"| qty={leg['precision_formatted_amount']} "
+                f"| minQty={leg['minimum_quantity_status']} "
+                f"| precision={leg['quantity_precision_status']} "
+                f"| minValue={leg['minimum_order_value_status']} "
+                f"| bookAge={leg['order_book_age_seconds']:.2f}s "
+                f"| slip={leg['slippage_pct']:.4f}% "
+                f"| leg={leg['leg_validation']}"
+            )
+            lines.append(
+                f"    quoteValue={leg['quote_notional']:.12g} "
+                f"| estFee={leg['estimated_fee_amount']:.12g} {leg['to']} "
+                f"| netReceived={leg['net_output']:.12g} {leg['to']} "
+                f"| remainder={leg['rounding_or_unspent_remainder']:.12g}"
+            )
+
+    best = snapshot["best_opportunity"]
+    lines.extend(["", "BEST OPPORTUNITY:"])
+    if best:
+        lines.append(
+            f"{best['route']} | {best['net_profit_pct']:.5f}% "
+            f"| ~{best['net_profit_usdt_estimate']:.8f} USDT estimated net profit"
+        )
+    else:
+        lines.append("NO QUALIFIED OPPORTUNITY - no route cleared the net-profit threshold.")
+
+    lines.extend([
+        "",
+        "IMPORTANT EXECUTION NOTES:",
+        "â¢ All three legs are simulations using fetched order books; MATU places no orders.",
+        "â¢ Fees are conservatively deducted from each leg's received asset.",
+        "â¢ Actual fee currency can depend on Bitget account fee-token/discount settings.",
+        "â¢ Minimum limits are checked when Bitget/CCXT provides them; NOT_PROVIDED is disclosed.",
+        "â¢ A read-only scan cannot guarantee a future fill or preserve prices after the scan.",
+    ])
+    return lines
 
 
 def scan_once():
@@ -416,14 +657,18 @@ def scan_once():
             else:
                 timestamp_status = "FRESH"
             valid_sides = bool(book.get("bids")) and bool(book.get("asks"))
+            market = exchange.market(symbol)
+            active_spot = market.get("spot") is True and market.get("active") is True
             market_results[symbol] = {
-                "market_status": "ACTIVE_SPOT",
+                "market_status": "ACTIVE_SPOT" if active_spot else "INACTIVE_OR_NOT_SPOT",
                 "best_bid": book["bids"][0][0] if book.get("bids") else None,
                 "best_ask": book["asks"][0][0] if book.get("asks") else None,
                 "order_book_age_seconds": round(age, 3) if age is not None else None,
                 "timestamp_status": timestamp_status,
                 "order_book_status": (
-                    "PASS" if valid_sides and timestamp_status == "FRESH" else "FAIL"
+                    "PASS"
+                    if active_spot and valid_sides and timestamp_status == "FRESH"
+                    else "FAIL"
                 ),
                 "fee_status": fee_status.get(symbol, "NOT_REQUIRED_FOR_VALUATION"),
                 "taker_fee": fees.get(symbol),
@@ -431,13 +676,12 @@ def scan_once():
             books[symbol] = (book, age)
         except Exception as exc:
             market_results[symbol] = {
-                "market_status": "ACTIVE_SPOT",
+                "market_status": "UNKNOWN",
                 "order_book_status": "FAIL",
                 "error": str(exc),
                 "fee_status": fee_status.get(symbol, "NOT_REQUIRED_FOR_VALUATION"),
             }
 
-    # Calculate each starting asset's quantity from the same USDT capital value.
     starting_amounts = {}
     starting_prices = {}
     starting_errors = {}
@@ -478,7 +722,15 @@ def scan_once():
                 "reason": str(exc),
             })
 
-    profitable = [item for item in route_results if item.get("status") == "PROFITABLE"]
+    profitable = [
+        item for item in route_results
+        if item.get("status") == "PROFITABLE"
+        and item.get("all_three_legs_validated") is True
+    ]
+    fully_validated = [
+        item for item in route_results
+        if item.get("all_three_legs_validated") is True
+    ]
     best = max(profitable, key=lambda item: item["net_profit_pct"]) if profitable else None
 
     snapshot = {
@@ -490,6 +742,7 @@ def scan_once():
         "starting_amounts": starting_amounts,
         "starting_amount_errors": starting_errors,
         "assets": sorted(ASSETS),
+        "eligible_spot_markets": len(market_symbols),
         "triangles_discovered": len(ROUTES) // 6,
         "directed_routes_tested": len(route_results),
         "markets_tested": len(all_symbols),
@@ -497,7 +750,12 @@ def scan_once():
         "routes": route_results,
         "best_opportunity": best,
         "profitable_routes": len(profitable),
-        "note": "Simulation only. No orders are placed. Starting quantities are valued using fresh order-book midpoints.",
+        "fully_validated_routes": len(fully_validated),
+        "note": (
+            "Read-only simulation. Precision-adjusted order quantities are used in "
+            "the book calculation. Fees are deducted from received assets as a "
+            "conservative assumption; actual account fee currency may differ."
+        ),
     }
 
     with state_lock:
@@ -511,53 +769,18 @@ def scan_once():
             "last_error": None,
         })
 
-    lines = [
-        "MATU - DYNAMIC BITGET TRIANGULAR SCAN",
-        f"Cycle: #{cycle}",
-        f"Assets: {', '.join(sorted(ASSETS))}",
-        f"Triangles discovered: {len(ROUTES) // 6}",
-        f"Directed routes tested: {len(route_results)}",
-        f"Starting capital per route: {START_CAPITAL_USDT:.2f} USDT equivalent",
-        f"Profitable routes: {len(profitable)}",
-        "",
-        "STARTING AMOUNTS (LIVE VALUATION):",
-    ]
-    for asset in sorted(ASSETS):
-        if asset in starting_amounts:
-            lines.append(
-                f"{asset}: {starting_amounts[asset]:.12g} {asset} "
-                f"(approximately {START_CAPITAL_USDT:.2f} USDT)"
-            )
-        else:
-            lines.append(f"{asset}: UNAVAILABLE - {starting_errors.get(asset, 'Unknown reason')}")
-
-    lines.append("")
-    for item in route_results:
-        if item.get("status") == "REJECTED":
-            lines.append(f"{item['route']}: REJECTED - {item['reason']}")
-        else:
-            lines.append(
-                f"{item['route']}: {item['status']} | "
-                f"Start: {item['start_amount']:.12g} {item['starting_asset']} "
-                f"(~{item['start_value_usdt']:.2f} USDT) | "
-                f"Net: {item['net_profit_pct']:.4f}% | "
-                f"Profit: {item['net_profit_asset']:.12g} {item['starting_asset']}"
-            )
-    if best:
-        lines.append(
-            f"BEST: {best['route']} | "
-            f"Profit: {best['net_profit_asset']:.12g} {best['starting_asset']} "
-            f"(~{best['net_profit_usdt_estimate']:.8f} USDT) "
-            f"({best['net_profit_pct']:.4f}%)"
-        )
-    else:
-        lines.append("BEST: No route met the configured net-profit threshold.")
-    lines.append("MODE: READ-ONLY - NO TRADES")
-
-    report = "\n".join(lines)
-    log.info(report.replace("\n", " | "))
+    report_lines = build_report(snapshot)
+    report_text = "\n".join(report_lines)
+    log.info("Completed cycle #%s | routes=%s | fully_validated=%s | profitable=%s",
+             cycle, len(route_results), len(fully_validated), len(profitable))
     if SEND_CYCLE_REPORTS:
-        send_telegram(report)
+        delivered = send_telegram_report(report_lines)
+        with state_lock:
+            state["telegram_last_delivery"] = {
+                "cycle": cycle,
+                "success": delivered,
+                "time_utc": utc_now(),
+            }
     return snapshot
 
 
@@ -572,6 +795,15 @@ def scanner_loop():
             scan_once()
         except Exception as exc:
             log.exception("Scanner cycle failed: %s", exc)
+            error_lines = [
+                "MATU - SCANNER ERROR",
+                f"Time UTC: {utc_now()}",
+                f"Error: {str(exc)[:2500]}",
+                "Mode: READ-ONLY - NO TRADES",
+                "MATU will attempt to reconnect and continue.",
+            ]
+            if SEND_CYCLE_REPORTS:
+                send_telegram_report(error_lines)
             with state_lock:
                 state["last_error"] = str(exc)
                 state["running"] = False
@@ -589,7 +821,7 @@ def scanner_loop():
 def home():
     return jsonify({
         "app": APP_NAME,
-        "message": "Bitget dynamic triangular arbitrage tester is running.",
+        "message": "Bitget triangular arbitrage validation scanner is running.",
         "mode": "READ-ONLY",
         "endpoints": ["/ping", "/status", "/markets"],
     })
@@ -616,6 +848,7 @@ def status():
                 1 for route in state["routes"] if route.get("status") == "PROFITABLE"
             ),
             "last_error": state["last_error"],
+            "telegram_last_delivery": state.get("telegram_last_delivery"),
         })
 
 
@@ -633,6 +866,7 @@ def markets():
             "routes": state["routes"],
             "best_opportunity": state["best_opportunity"],
             "last_error": state["last_error"],
+            "telegram_last_delivery": state.get("telegram_last_delivery"),
         })
 
 
