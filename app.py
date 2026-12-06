@@ -1,1145 +1,494 @@
-
 import os
 import time
-import math
-import asyncio
 import logging
 import threading
-import requests
+from datetime import datetime, timezone
 
-import ccxt.async_support as ccxt
+import ccxt
+import requests
 from flask import Flask, jsonify
 
-
-# =========================================================
-# MATU - BITGET SPOT VERIFICATION TEST
-# READ-ONLY: PRICE + ORDER BOOK + LIQUIDITY + FEES
-# =========================================================
+# ============================================================
+# MATU - BITGET TRIANGULAR ARBITRAGE TESTER
+# STAGE 1: BTC, ETH, SOL
+# READ-ONLY: NEVER PLACES ORDERS OR MOVES FUNDS
+# ============================================================
 
 APP_NAME = "MATU"
+SCAN_INTERVAL = max(5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5")))
+FEE_REFRESH_SECONDS = max(300, int(os.getenv("FEE_REFRESH_SECONDS", "3600")))
+FEE_RETRY_SECONDS = max(60, int(os.getenv("FEE_RETRY_SECONDS", "300")))
+START_AMOUNT_USDT = max(1.0, float(os.getenv("START_AMOUNT_USDT", "20")))
+ORDER_BOOK_LIMIT = max(10, int(os.getenv("ORDER_BOOK_LIMIT", "20")))
+MAX_DATA_AGE_SECONDS = max(1, float(os.getenv("MAX_DATA_AGE_SECONDS", "10")))
+MAX_DEPTH_SLIPPAGE_PCT = max(0.01, float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.5")))
+MIN_NET_PROFIT_PCT = float(os.getenv("MIN_NET_PROFIT_PCT", "0.10"))
+SEND_CYCLE_REPORTS = os.getenv("SEND_CYCLE_REPORTS", "true").lower() == "true"
+PORT = int(os.getenv("PORT", "10000"))
 
-TEST_SYMBOLS = [
-    "BTC/USDT",
-    "ETH/USDT",
-    "SOL/USDT"
+# The three test assets plus USDT. Cross-pairs are required for triangles.
+ASSETS = {"USDT", "BTC", "ETH", "SOL"}
+ROUTES = [
+    ["USDT", "BTC", "ETH", "USDT"],
+    ["USDT", "BTC", "SOL", "USDT"],
+    ["USDT", "ETH", "SOL", "USDT"],
 ]
 
-SCAN_INTERVAL = max(
-    5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5"))
-)
-
-FEE_REFRESH_SECONDS = max(
-    300, int(os.getenv("FEE_REFRESH_SECONDS", "3600"))
-)
-
-FEE_RETRY_SECONDS = max(
-    60, int(os.getenv("FEE_RETRY_SECONDS", "300"))
-)
-
-ORDER_BOOK_LIMIT = 20
-
-DEPTH_TEST_USDT = max(
-    1.0, float(os.getenv("DEPTH_TEST_USDT", "100"))
-)
-
-MAX_DEPTH_SLIPPAGE_PCT = max(
-    0.01, float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.5"))
-)
-
-MAX_DATA_AGE_SECONDS = max(
-    5, int(os.getenv("MAX_DATA_AGE_SECONDS", "30"))
-)
-
-API_TIMEOUT = 20000
-
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-
-TELEGRAM_CHAT_ID = (
-    os.getenv("TELEGRAM_CHAT_ID")
-    or os.getenv("CHAT_ID")
-    or ""
-)
-
-BITGET_API_KEY = os.getenv("BITGET_API_KEY", "")
-BITGET_SECRET = os.getenv("BITGET_SECRET", "")
-
-BITGET_PASSPHRASE = (
-    os.getenv("BITGET_PASSPHRASE")
-    or os.getenv("BITGET_PASSWORD")
-    or ""
-)
-
-
-# =========================================================
-# LOGGING
-# =========================================================
-
 logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
-
-logger = logging.getLogger(APP_NAME)
-
-
-# =========================================================
-# FLASK
-# =========================================================
+log = logging.getLogger(APP_NAME)
 
 app = Flask(__name__)
-
-status_lock = threading.Lock()
-
-status = {
-    "application": APP_NAME,
-    "exchange": "Bitget",
+state_lock = threading.Lock()
+state = {
+    "app": APP_NAME,
     "mode": "READ-ONLY",
-    "scanner": "STARTING",
-    "test_symbols": TEST_SYMBOLS,
-    "scan_count": 0,
-    "markets_passed": 0,
-    "markets_failed": 0,
-    "last_scan": None,
-    "last_fee_scan": None,
-    "last_error": None
+    "running": False,
+    "cycle": 0,
+    "last_scan_utc": None,
+    "markets": {},
+    "routes": [],
+    "best_opportunity": None,
+    "last_error": None,
 }
 
-market_data = {}
+exchange = None
+market_symbols = set()
+fees = {}
+fee_status = {}
+last_fee_refresh = 0.0
+telegram_session = requests.Session()
 
 
-def update_status(**kwargs):
-    with status_lock:
-        status.update(kwargs)
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
 
 
-def get_status():
-    with status_lock:
-        return dict(status)
+def send_telegram(message):
+    token = os.getenv("BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID")
+    if not token or not chat_id:
+        log.info("Telegram not configured; report kept in MATU status.")
+        return False
+    try:
+        response = telegram_session.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data={"chat_id": chat_id, "text": message},
+            timeout=12,
+        )
+        response.raise_for_status()
+        return True
+    except Exception as exc:
+        log.warning("Telegram send failed: %s", exc)
+        return False
 
 
-def get_market_data():
-    with status_lock:
-        return {
-            symbol: dict(data)
-            for symbol, data in market_data.items()
-        }
+def create_exchange():
+    config = {
+        "enableRateLimit": True,
+        "timeout": 20000,
+        "options": {"defaultType": "spot"},
+    }
+    key = os.getenv("BITGET_API_KEY")
+    secret = os.getenv("BITGET_SECRET")
+    password = os.getenv("BITGET_PASSPHRASE") or os.getenv("BITGET_PASSWORD")
+    if key and secret and password:
+        config.update({"apiKey": key, "secret": secret, "password": password})
+        log.info("Bitget credentials detected; account-specific fee lookup enabled.")
+    else:
+        log.warning(
+            "Bitget credentials incomplete. Public market data may work, "
+            "but fees will remain UNVERIFIED and routes will not be approved."
+        )
+    return ccxt.bitget(config)
+
+
+def load_markets():
+    global market_symbols
+    exchange.load_markets(reload=True)
+    market_symbols = set()
+    for symbol, market in exchange.markets.items():
+        if (
+            market.get("spot") is True
+            and market.get("active") is True
+            and market.get("base") in ASSETS
+            and market.get("quote") in ASSETS
+        ):
+            market_symbols.add(symbol)
+    log.info("Eligible active Spot markets among test assets: %s", len(market_symbols))
+
+
+def required_symbols_for_routes():
+    required = set()
+    for route in ROUTES:
+        for source, target in zip(route, route[1:]):
+            direct = f"{target}/{source}"
+            inverse = f"{source}/{target}"
+            if direct in market_symbols:
+                required.add(direct)
+            elif inverse in market_symbols:
+                required.add(inverse)
+    return sorted(required)
+
+
+def refresh_fees(force=False):
+    global fees, fee_status, last_fee_refresh
+    now = time.time()
+    interval = FEE_REFRESH_SECONDS if all(
+        fee_status.get(s) == "VERIFIED" for s in required_symbols_for_routes()
+    ) else FEE_RETRY_SECONDS
+    if not force and now - last_fee_refresh < interval:
+        return
+    symbols = required_symbols_for_routes()
+    for symbol in symbols:
+        try:
+            result = exchange.fetch_trading_fee(symbol)
+            taker = result.get("taker")
+            if taker is None:
+                raise ValueError("Bitget did not return a taker fee")
+            taker = float(taker)
+            if not 0 <= taker < 0.1:
+                raise ValueError(f"Unexpected taker fee value: {taker}")
+            fees[symbol] = taker
+            fee_status[symbol] = "VERIFIED"
+            log.info("Fee verified | %s | taker=%.6f", symbol, taker)
+        except Exception as exc:
+            fee_status[symbol] = "UNVERIFIED"
+            fees.pop(symbol, None)
+            log.warning("Fee verification failed | %s | %s", symbol, exc)
+    last_fee_refresh = now
+
+
+def timestamp_age_ms(timestamp):
+    if timestamp is None:
+        return None
+    try:
+        ts = float(timestamp)
+        if ts > 10_000_000_000:
+            ts /= 1000.0
+        return max(0.0, time.time() - ts)
+    except (TypeError, ValueError):
+        return None
+
+
+def get_book(symbol):
+    book = exchange.fetch_order_book(symbol, limit=ORDER_BOOK_LIMIT)
+    age = timestamp_age_ms(book.get("timestamp"))
+    return book, age
+
+
+def convert_with_book(amount_in, source, target, symbol, book, fee_rate):
+    """
+    Convert a complete input amount through one order book.
+    Fees are conservatively deducted from the received asset on every leg.
+    Returns conversion details or raises ValueError.
+    """
+    market = exchange.market(symbol)
+    base, quote = market["base"], market["quote"]
+
+    if source == base and target == quote:
+        levels = book.get("bids") or []
+        if not levels:
+            raise ValueError("No bid levels")
+        remaining = amount_in
+        gross_out = 0.0
+        filled = 0.0
+        best_price = float(levels[0][0])
+        for price, quantity in levels:
+            price, quantity = float(price), float(quantity)
+            take = min(remaining, quantity)
+            gross_out += take * price
+            filled += take
+            remaining -= take
+            if remaining <= max(1e-12, amount_in * 1e-10):
+                break
+        if remaining > max(1e-12, amount_in * 1e-10):
+            raise ValueError("Insufficient bid depth for full input")
+        average_price = gross_out / filled
+        slippage_pct = max(0.0, (best_price - average_price) / best_price * 100)
+        gross_received = gross_out
+
+    elif source == quote and target == base:
+        levels = book.get("asks") or []
+        if not levels:
+            raise ValueError("No ask levels")
+        remaining = amount_in
+        gross_received = 0.0
+        spent = 0.0
+        best_price = float(levels[0][0])
+        for price, quantity in levels:
+            price, quantity = float(price), float(quantity)
+            level_cost = price * quantity
+            take_cost = min(remaining, level_cost)
+            gross_received += take_cost / price
+            spent += take_cost
+            remaining -= take_cost
+            if remaining <= max(1e-12, amount_in * 1e-10):
+                break
+        if remaining > max(1e-12, amount_in * 1e-10):
+            raise ValueError("Insufficient ask depth for full input")
+        average_price = spent / gross_received
+        slippage_pct = max(0.0, (average_price - best_price) / best_price * 100)
+
+    else:
+        raise ValueError(f"Pair {symbol} cannot convert {source} to {target}")
+
+    if slippage_pct > MAX_DEPTH_SLIPPAGE_PCT:
+        raise ValueError(
+            f"Slippage {slippage_pct:.4f}% exceeds "
+            f"{MAX_DEPTH_SLIPPAGE_PCT:.4f}%"
+        )
+
+    net_received = gross_received * (1.0 - fee_rate)
+    return {
+        "symbol": symbol,
+        "from": source,
+        "to": target,
+        "input": amount_in,
+        "gross_output": gross_received,
+        "fee_rate": fee_rate,
+        "net_output": net_received,
+        "average_price": average_price,
+        "slippage_pct": slippage_pct,
+    }
+
+
+def symbol_for_conversion(source, target):
+    direct = f"{target}/{source}"  # source is quote; buy target base
+    inverse = f"{source}/{target}"  # source is base; sell into target quote
+    if direct in market_symbols:
+        return direct
+    if inverse in market_symbols:
+        return inverse
+    return None
+
+
+def evaluate_route(route, books):
+    amount = START_AMOUNT_USDT
+    legs = []
+    total_slippage = 0.0
+    for source, target in zip(route, route[1:]):
+        symbol = symbol_for_conversion(source, target)
+        if not symbol:
+            raise ValueError(f"Missing active Spot pair for {source} to {target}")
+        if fee_status.get(symbol) != "VERIFIED" or symbol not in fees:
+            raise ValueError(f"Fee not verified for {symbol}")
+        if symbol not in books:
+            raise ValueError(f"No live order book for {symbol}")
+        book, age = books[symbol]
+        if age is None:
+            raise ValueError(f"Exchange timestamp unavailable for {symbol}")
+        if age > MAX_DATA_AGE_SECONDS:
+            raise ValueError(f"Stale order book for {symbol}: {age:.2f}s")
+        leg = convert_with_book(amount, source, target, symbol, book, fees[symbol])
+        leg["order_book_age_seconds"] = round(age, 3)
+        legs.append(leg)
+        amount = leg["net_output"]
+        total_slippage += leg["slippage_pct"]
+
+    profit = amount - START_AMOUNT_USDT
+    profit_pct = profit / START_AMOUNT_USDT * 100
+    return {
+        "route": " -> ".join(route),
+        "start_amount_usdt": START_AMOUNT_USDT,
+        "final_amount_usdt": amount,
+        "net_profit_usdt": profit,
+        "net_profit_pct": profit_pct,
+        "legs": legs,
+        "status": "PROFITABLE" if profit_pct >= MIN_NET_PROFIT_PCT else "NOT_PROFITABLE",
+    }
+
+
+def scan_once():
+    global state
+    with state_lock:
+        state["cycle"] += 1
+        cycle = state["cycle"]
+    refresh_fees()
+    symbols = required_symbols_for_routes()
+    books = {}
+    market_results = {}
+
+    for symbol in symbols:
+        try:
+            book, age = get_book(symbol)
+            if age is None:
+                timestamp_status = "UNAVAILABLE"
+            elif age > MAX_DATA_AGE_SECONDS:
+                timestamp_status = "STALE"
+            else:
+                timestamp_status = "FRESH"
+            valid_sides = bool(book.get("bids")) and bool(book.get("asks"))
+            market_results[symbol] = {
+                "market_status": "ACTIVE_SPOT",
+                "best_bid": book["bids"][0][0] if book.get("bids") else None,
+                "best_ask": book["asks"][0][0] if book.get("asks") else None,
+                "order_book_age_seconds": round(age, 3) if age is not None else None,
+                "timestamp_status": timestamp_status,
+                "order_book_status": (
+                    "PASS" if valid_sides and timestamp_status == "FRESH" else "FAIL"
+                ),
+                "fee_status": fee_status.get(symbol, "UNVERIFIED"),
+                "taker_fee": fees.get(symbol),
+            }
+            books[symbol] = (book, age)
+        except Exception as exc:
+            market_results[symbol] = {
+                "market_status": "ACTIVE_SPOT",
+                "order_book_status": "FAIL",
+                "error": str(exc),
+                "fee_status": fee_status.get(symbol, "UNVERIFIED"),
+            }
+
+    route_results = []
+    for route in ROUTES:
+        try:
+            route_results.append(evaluate_route(route, books))
+        except Exception as exc:
+            route_results.append({
+                "route": " -> ".join(route),
+                "status": "REJECTED",
+                "reason": str(exc),
+            })
+
+    profitable = [
+        item for item in route_results
+        if item.get("status") == "PROFITABLE"
+    ]
+    best = max(profitable, key=lambda item: item["net_profit_pct"]) if profitable else None
+
+    snapshot = {
+        "app": APP_NAME,
+        "mode": "READ-ONLY",
+        "cycle": cycle,
+        "scan_time_utc": utc_now(),
+        "start_amount_usdt": START_AMOUNT_USDT,
+        "markets_tested": len(symbols),
+        "markets": market_results,
+        "routes": route_results,
+        "best_opportunity": best,
+        "profitable_routes": len(profitable),
+        "note": "Simulation only. No orders are placed.",
+    }
+    with state_lock:
+        state.update({
+            "running": True,
+            "last_scan_utc": snapshot["scan_time_utc"],
+            "markets": market_results,
+            "routes": route_results,
+            "best_opportunity": best,
+            "last_error": None,
+        })
+
+    lines = [
+        "MATU - BITGET TRIANGULAR TEST",
+        f"Cycle: #{cycle}",
+        f"Markets checked: {len(symbols)}",
+        f"Starting amount: {START_AMOUNT_USDT:.2f} USDT",
+        f"Profitable routes: {len(profitable)}",
+    ]
+    for item in route_results:
+        if item.get("status") == "REJECTED":
+            lines.append(f"{item['route']}: REJECTED - {item['reason']}")
+        else:
+            lines.append(
+                f"{item['route']}: {item['status']} | "
+                f"Net: {item['net_profit_pct']:.4f}% | "
+                f"Final: {item['final_amount_usdt']:.8f}"
+            )
+    if best:
+        lines.append(
+            f"BEST: {best['route']} | "
+            f"Profit: {best['net_profit_usdt']:.8f} USDT "
+            f"({best['net_profit_pct']:.4f}%)"
+        )
+    else:
+        lines.append("BEST: No route met the net-profit threshold.")
+    lines.append("MODE: READ-ONLY - NO TRADES")
+    report = "\n".join(lines)
+    log.info(report.replace("\n", " | "))
+    if SEND_CYCLE_REPORTS:
+        send_telegram(report)
+    return snapshot
+
+
+def scanner_loop():
+    global exchange
+    while True:
+        try:
+            if exchange is None:
+                exchange = create_exchange()
+                load_markets()
+                refresh_fees(force=True)
+            scan_once()
+        except Exception as exc:
+            log.exception("Scanner cycle failed: %s", exc)
+            with state_lock:
+                state["last_error"] = str(exc)
+                state["running"] = False
+            try:
+                if exchange:
+                    exchange.close()
+            except Exception:
+                pass
+            exchange = None
+            time.sleep(10)
+        time.sleep(SCAN_INTERVAL)
 
 
 @app.route("/")
 def home():
     return jsonify({
-        "application": APP_NAME,
-        "message": "MATU Bitget verification scanner running",
-        "status": get_status()
+        "app": APP_NAME,
+        "message": "Bitget triangular arbitrage tester is running.",
+        "mode": "READ-ONLY",
+        "endpoints": ["/ping", "/status", "/markets"],
     })
 
 
 @app.route("/ping")
 def ping():
-    return jsonify({
-        "status": "OK",
-        "application": APP_NAME
-    })
+    return jsonify({"status": "ok", "app": APP_NAME, "time_utc": utc_now()})
 
 
 @app.route("/status")
-def scanner_status():
-    return jsonify(get_status())
+def status():
+    with state_lock:
+        return jsonify({
+            "app": state["app"],
+            "mode": state["mode"],
+            "running": state["running"],
+            "cycle": state["cycle"],
+            "last_scan_utc": state["last_scan_utc"],
+            "last_error": state["last_error"],
+            "profitable_routes": sum(
+                1 for r in state["routes"] if r.get("status") == "PROFITABLE"
+            ),
+        })
 
 
 @app.route("/markets")
-def all_markets():
-    data = get_market_data()
+def markets():
+    with state_lock:
+        return jsonify({
+            "app": state["app"],
+            "mode": state["mode"],
+            "cycle": state["cycle"],
+            "last_scan_utc": state["last_scan_utc"],
+            "markets": state["markets"],
+            "routes": state["routes"],
+            "best_opportunity": state["best_opportunity"],
+            "last_error": state["last_error"],
+        })
+
+
+def start_background_scanner():
+    thread = threading.Thread(target=scanner_loop, name="matu-scanner", daemon=True)
+    thread.start()
 
-    return jsonify({
-        "total_test_markets": len(data),
-        "markets": data
-    })
-
-
-# =========================================================
-# TELEGRAM
-# =========================================================
-
-def send_telegram_sync(message):
-
-    if not BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        logger.warning("Telegram is not configured")
-        return False
-
-    url = (
-        f"https://api.telegram.org/bot"
-        f"{BOT_TOKEN}/sendMessage"
-    )
-
-    try:
-        response = requests.post(
-            url,
-            json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": message
-            },
-            timeout=10
-        )
-
-        response.raise_for_status()
-
-        result = response.json()
-
-        if not result.get("ok"):
-            logger.error("Telegram rejected message")
-            return False
-
-        return True
-
-    except Exception as error:
-        logger.error("Telegram error: %s", error)
-        return False
-
-
-async def telegram_worker(queue):
-
-    logger.info("Telegram notification worker started")
-
-    while True:
-        message = await queue.get()
-
-        try:
-            await asyncio.to_thread(
-                send_telegram_sync,
-                message
-            )
-
-        except Exception as error:
-            logger.error(
-                "Telegram worker error: %s",
-                error
-            )
-
-        finally:
-            queue.task_done()
-
-
-def queue_message(queue, message):
-
-    try:
-        queue.put_nowait(message)
-
-    except asyncio.QueueFull:
-        logger.error("Telegram queue full")
-
-
-# =========================================================
-# BITGET CONNECTION
-# =========================================================
-
-def create_exchange():
-
-    config = {
-        "enableRateLimit": True,
-        "timeout": API_TIMEOUT,
-        "options": {
-            "defaultType": "spot"
-        }
-    }
-
-    if BITGET_API_KEY:
-        config["apiKey"] = BITGET_API_KEY
-
-    if BITGET_SECRET:
-        config["secret"] = BITGET_SECRET
-
-    if BITGET_PASSPHRASE:
-        config["password"] = BITGET_PASSPHRASE
-
-    return ccxt.bitget(config)
-
-
-# =========================================================
-# HELPERS
-# =========================================================
-
-def utc_now():
-    return time.strftime(
-        "%Y-%m-%d %H:%M:%S UTC",
-        time.gmtime()
-    )
-
-
-def valid_number(value):
-
-    try:
-        number = float(value)
-
-        return (
-            math.isfinite(number)
-            and number > 0
-        )
-
-    except (TypeError, ValueError):
-        return False
-
-
-def exchange_timestamp_age(timestamp):
-
-    if timestamp is None:
-        return None
-
-    try:
-        timestamp = float(timestamp)
-
-        if timestamp > 100000000000:
-            timestamp /= 1000
-
-        age = time.time() - timestamp
-
-        if age < -5:
-            return None
-
-        return max(0, age)
-
-    except (TypeError, ValueError):
-        return None
-
-
-def market_information(exchange, symbol):
-
-    market = exchange.markets.get(symbol)
-
-    if not market:
-        return {
-            "tradable": False,
-            "reason": "MARKET_NOT_FOUND",
-            "market_status": "NOT_FOUND"
-        }
-
-    if market.get("spot") is not True:
-        return {
-            "tradable": False,
-            "reason": "NOT_CONFIRMED_SPOT",
-            "market_status": "REJECTED"
-        }
-
-    if market.get("active") is not True:
-        return {
-            "tradable": False,
-            "reason": "MARKET_NOT_CONFIRMED_ACTIVE",
-            "market_status": "INACTIVE_OR_UNKNOWN"
-        }
-
-    info = market.get("info") or {}
-
-    exchange_status = info.get("status")
-
-    return {
-        "tradable": True,
-        "reason": None,
-        "market_status": "ACTIVE_SPOT",
-        "exchange_status": exchange_status
-    }
-
-
-# =========================================================
-# ORDER BOOK DEPTH CALCULATION
-# =========================================================
-
-def calculate_depth(levels, side, best_price):
-
-    total_quote = 0.0
-    valid_levels = 0
-
-    if side == "bid":
-        minimum_price = (
-            best_price *
-            (1 - MAX_DEPTH_SLIPPAGE_PCT / 100)
-        )
-
-        for level in levels:
-
-            if len(level) < 2:
-                continue
-
-            price, amount = level[0], level[1]
-
-            if not valid_number(price):
-                continue
-
-            if not valid_number(amount):
-                continue
-
-            price = float(price)
-            amount = float(amount)
-
-            if price < minimum_price:
-                continue
-
-            total_quote += price * amount
-            valid_levels += 1
-
-    else:
-        maximum_price = (
-            best_price *
-            (1 + MAX_DEPTH_SLIPPAGE_PCT / 100)
-        )
-
-        for level in levels:
-
-            if len(level) < 2:
-                continue
-
-            price, amount = level[0], level[1]
-
-            if not valid_number(price):
-                continue
-
-            if not valid_number(amount):
-                continue
-
-            price = float(price)
-            amount = float(amount)
-
-            if price > maximum_price:
-                continue
-
-            total_quote += price * amount
-            valid_levels += 1
-
-    return {
-        "quote_depth": round(total_quote, 8),
-        "levels_counted": valid_levels
-    }
-
-
-# =========================================================
-# FEE STORAGE
-# =========================================================
-
-fee_cache = {}
-
-
-# =========================================================
-# INDIVIDUAL MARKET VERIFICATION
-# =========================================================
-
-async def verify_market(exchange, symbol):
-
-    received_at = time.time()
-
-    result = {
-        "symbol": symbol,
-        "scan_time": utc_now(),
-        "market_status": "UNKNOWN",
-        "tradable": False,
-        "price_status": "NOT_CHECKED",
-        "order_book_status": "NOT_CHECKED",
-        "liquidity_status": "NOT_CHECKED",
-        "verification_status": "FAIL"
-    }
-
-    market_check = market_information(
-        exchange,
-        symbol
-    )
-
-    result.update(market_check)
-
-    if not market_check["tradable"]:
-
-        result["price_status"] = "SKIPPED"
-        result["order_book_status"] = "SKIPPED"
-        result["liquidity_status"] = "SKIPPED"
-        result["verification_reason"] = (
-            market_check["reason"]
-        )
-
-        return result
-
-    # Fetch ticker and order book concurrently.
-    ticker_result, book_result = await asyncio.gather(
-        exchange.fetch_ticker(symbol),
-        exchange.fetch_order_book(
-            symbol,
-            limit=ORDER_BOOK_LIMIT
-        ),
-        return_exceptions=True
-    )
-
-    result["request_received_at"] = utc_now()
-
-    # -----------------------------------------------------
-    # PRICE CHECK
-    # -----------------------------------------------------
-
-    if isinstance(ticker_result, Exception):
-
-        result["price_status"] = "FAILED"
-        result["price_error"] = str(ticker_result)[:300]
-
-    else:
-
-        bid = ticker_result.get("bid")
-        ask = ticker_result.get("ask")
-
-        if valid_number(bid) and valid_number(ask):
-
-            bid = float(bid)
-            ask = float(ask)
-
-            if bid <= ask:
-
-                result["bid"] = bid
-                result["ask"] = ask
-
-                result["spread_pct"] = round(
-                    ((ask - bid) / ask) * 100,
-                    8
-                )
-
-                result["price_status"] = "PASS"
-
-                ticker_age = exchange_timestamp_age(
-                    ticker_result.get("timestamp")
-                )
-
-                result["ticker_exchange_timestamp"] = (
-                    ticker_result.get("datetime")
-                )
-
-                result["ticker_age_seconds"] = ticker_age
-
-                if ticker_age is None:
-                    result["ticker_timestamp_quality"] = (
-                        "EXCHANGE_TIMESTAMP_UNAVAILABLE"
-                    )
-                elif ticker_age > MAX_DATA_AGE_SECONDS:
-                    result["price_status"] = "STALE"
-                else:
-                    result["ticker_timestamp_quality"] = (
-                        "EXCHANGE_TIMESTAMP_CHECKED"
-                    )
-
-            else:
-
-                result["price_status"] = "INVALID"
-                result["price_error"] = "Bid exceeds ask"
-
-        else:
-
-            result["price_status"] = "INVALID"
-            result["price_error"] = (
-                "Missing or invalid bid/ask"
-            )
-
-    # -----------------------------------------------------
-    # ORDER BOOK CHECK
-    # -----------------------------------------------------
-
-    if isinstance(book_result, Exception):
-
-        result["order_book_status"] = "FAILED"
-        result["order_book_error"] = str(book_result)[:300]
-
-    else:
-
-        bids = book_result.get("bids") or []
-        asks = book_result.get("asks") or []
-
-        result["bid_levels_returned"] = len(bids)
-        result["ask_levels_returned"] = len(asks)
-
-        if not bids or not asks:
-
-            result["order_book_status"] = "EMPTY"
-
-        elif (
-            not valid_number(bids[0][0])
-            or not valid_number(asks[0][0])
-        ):
-
-            result["order_book_status"] = "INVALID"
-
-        else:
-
-            best_bid = float(bids[0][0])
-            best_ask = float(asks[0][0])
-
-            bid_depth = calculate_depth(
-                bids,
-                "bid",
-                best_bid
-            )
-
-            ask_depth = calculate_depth(
-                asks,
-                "ask",
-                best_ask
-            )
-
-            result["best_order_book_bid"] = best_bid
-            result["best_order_book_ask"] = best_ask
-
-            result["bid_depth_usdt"] = (
-                bid_depth["quote_depth"]
-            )
-
-            result["ask_depth_usdt"] = (
-                ask_depth["quote_depth"]
-            )
-
-            result["bid_depth_levels"] = (
-                bid_depth["levels_counted"]
-            )
-
-            result["ask_depth_levels"] = (
-                ask_depth["levels_counted"]
-            )
-
-            result["order_book_status"] = "PASS"
-
-            book_age = exchange_timestamp_age(
-                book_result.get("timestamp")
-            )
-
-            result["order_book_exchange_timestamp"] = (
-                book_result.get("datetime")
-            )
-
-            result["order_book_age_seconds"] = book_age
-
-            if book_age is None:
-                result["order_book_timestamp_quality"] = (
-                    "EXCHANGE_TIMESTAMP_UNAVAILABLE"
-                )
-            elif book_age > MAX_DATA_AGE_SECONDS:
-                result["order_book_status"] = "STALE"
-            else:
-                result["order_book_timestamp_quality"] = (
-                    "EXCHANGE_TIMESTAMP_CHECKED"
-                )
-
-            enough_bid_depth = (
-                bid_depth["quote_depth"] >= DEPTH_TEST_USDT
-            )
-
-            enough_ask_depth = (
-                ask_depth["quote_depth"] >= DEPTH_TEST_USDT
-            )
-
-            if enough_bid_depth and enough_ask_depth:
-                result["liquidity_status"] = "PASS"
-            else:
-                result["liquidity_status"] = "INSUFFICIENT"
-
-    # -----------------------------------------------------
-    # FEE CHECK
-    # -----------------------------------------------------
-
-    fee = fee_cache.get(symbol, {})
-
-    result["maker_fee"] = fee.get("maker")
-    result["taker_fee"] = fee.get("taker")
-    result["fee_status"] = fee.get(
-        "status",
-        "UNVERIFIED"
-    )
-
-    result["fee_updated"] = fee.get("updated")
-
-    # -----------------------------------------------------
-    # OVERALL RESULT
-    # -----------------------------------------------------
-
-    checks_passed = (
-        result["tradable"]
-        and result["price_status"] == "PASS"
-        and result["order_book_status"] == "PASS"
-        and result["liquidity_status"] == "PASS"
-        and result["fee_status"] == "VERIFIED"
-    )
-
-    if checks_passed:
-
-        result["verification_status"] = "PASS"
-
-        result["verification_reason"] = (
-            "Tradable market, valid prices, sufficient "
-            "order-book depth and verified fees"
-        )
-
-    else:
-
-        result["verification_status"] = "FAIL"
-
-        failed_checks = []
-
-        if not result["tradable"]:
-            failed_checks.append("MARKET")
-
-        if result["price_status"] != "PASS":
-            failed_checks.append("PRICE")
-
-        if result["order_book_status"] != "PASS":
-            failed_checks.append("ORDER_BOOK")
-
-        if result["liquidity_status"] != "PASS":
-            failed_checks.append("LIQUIDITY")
-
-        if result["fee_status"] != "VERIFIED":
-            failed_checks.append("FEE")
-
-        result["verification_reason"] = ", ".join(
-            failed_checks
-        )
-
-    result["request_duration_seconds"] = round(
-        time.time() - received_at,
-        3
-    )
-
-    return result
-
-
-# =========================================================
-# PRICE AND LIQUIDITY SCANNER
-# =========================================================
-
-async def price_scanner(exchange, queue):
-
-    scan_number = 0
-
-    logger.info(
-        "MATU VERIFICATION SCANNER STARTED | "
-        "Interval: %s seconds | "
-        "Markets: %s",
-        SCAN_INTERVAL,
-        TEST_SYMBOLS
-    )
-
-    next_scan = asyncio.get_running_loop().time()
-
-    while True:
-
-        scan_number += 1
-
-        try:
-
-            results = await asyncio.gather(
-                *[
-                    verify_market(exchange, symbol)
-                    for symbol in TEST_SYMBOLS
-                ],
-                return_exceptions=True
-            )
-
-            successful = 0
-            failed = 0
-            updated = {}
-
-            for symbol, result in zip(
-                TEST_SYMBOLS,
-                results
-            ):
-
-                if isinstance(result, Exception):
-
-                    logger.error(
-                        "%s verification error: %s",
-                        symbol,
-                        result
-                    )
-
-                    updated[symbol] = {
-                        "symbol": symbol,
-                        "verification_status": "FAIL",
-                        "verification_reason": str(result)[:300],
-                        "scan_time": utc_now()
-                    }
-
-                    failed += 1
-                    continue
-
-                updated[symbol] = result
-
-                if result.get("verification_status") == "PASS":
-                    successful += 1
-                else:
-                    failed += 1
-
-                logger.info(
-                    "%s | Market: %s | Price: %s | "
-                    "Order Book: %s | Liquidity: %s | "
-                    "Fees: %s | Overall: %s | "
-                    "Bid depth: %s USDT | "
-                    "Ask depth: %s USDT",
-                    symbol,
-                    result.get("market_status"),
-                    result.get("price_status"),
-                    result.get("order_book_status"),
-                    result.get("liquidity_status"),
-                    result.get("fee_status"),
-                    result.get("verification_status"),
-                    result.get("bid_depth_usdt"),
-                    result.get("ask_depth_usdt")
-                )
-
-            with status_lock:
-
-                market_data.clear()
-                market_data.update(updated)
-
-            timestamp = utc_now()
-
-            update_status(
-                scanner="RUNNING",
-                scan_count=scan_number,
-                markets_passed=successful,
-                markets_failed=failed,
-                last_scan=timestamp,
-                last_error=None
-            )
-
-            # -------------------------------------------------
-            # TELEGRAM SUMMARY
-            # -------------------------------------------------
-
-            lines = []
-
-            for symbol in TEST_SYMBOLS:
-
-                item = updated.get(symbol, {})
-
-                lines.append(
-                    f"{symbol}\n"
-                    f"Market: {item.get('market_status', 'UNKNOWN')}\n"
-                    f"Price: {item.get('price_status', 'UNKNOWN')}\n"
-                    f"Order Book: {item.get('order_book_status', 'UNKNOWN')}\n"
-                    f"Liquidity: {item.get('liquidity_status', 'UNKNOWN')}\n"
-                    f"Bid Depth: {item.get('bid_depth_usdt', 'N/A')} USDT\n"
-                    f"Ask Depth: {item.get('ask_depth_usdt', 'N/A')} USDT\n"
-                    f"Fee: {item.get('fee_status', 'UNVERIFIED')}\n"
-                    f"Result: {item.get('verification_status', 'FAIL')}"
-                )
-
-            message = (
-                "MATU - BITGET VERIFICATION TEST\n\n"
-                f"Cycle: #{scan_number}\n"
-                f"Markets Tested: {len(TEST_SYMBOLS)}\n"
-                f"Passed: {successful}\n"
-                f"Failed: {failed}\n"
-                f"Test Depth: {DEPTH_TEST_USDT} USDT\n"
-                f"Maximum Depth Price Range: "
-                f"{MAX_DEPTH_SLIPPAGE_PCT}%\n"
-                f"Scan Time: {timestamp}\n\n"
-                + "\n\n".join(lines)
-                + "\n\nMODE: READ-ONLY"
-            )
-
-            queue_message(queue, message)
-
-        except Exception as error:
-
-            logger.exception(
-                "Verification cycle failed"
-            )
-
-            update_status(
-                scanner="RUNNING - RETRYING",
-                last_error=str(error)
-            )
-
-            queue_message(
-                queue,
-                (
-                    "MATU VERIFICATION ERROR\n\n"
-                    f"Cycle: #{scan_number}\n"
-                    f"Error: {str(error)[:500]}\n"
-                    "MATU will retry.\n"
-                    "MODE: READ-ONLY"
-                )
-            )
-
-        # Start-to-start scan interval.
-        next_scan += SCAN_INTERVAL
-
-        now = asyncio.get_running_loop().time()
-
-        delay = next_scan - now
-
-        if delay > 0:
-            await asyncio.sleep(delay)
-        else:
-            next_scan = now
-
-
-# =========================================================
-# ACTUAL FEE RETRIEVAL
-# =========================================================
-
-async def retrieve_one_fee(exchange, symbol):
-
-    try:
-
-        result = await exchange.fetch_trading_fee(symbol)
-
-        maker = result.get("maker")
-        taker = result.get("taker")
-
-        if maker is None or taker is None:
-            raise ValueError(
-                "Maker/taker fee missing from response"
-            )
-
-        maker = float(maker)
-        taker = float(taker)
-
-        if (
-            not math.isfinite(maker)
-            or not math.isfinite(taker)
-            or maker < 0
-            or taker < 0
-        ):
-            raise ValueError("Invalid fee values")
-
-        fee_cache[symbol] = {
-            "maker": maker,
-            "taker": taker,
-            "status": "VERIFIED",
-            "updated": utc_now()
-        }
-
-        logger.info(
-            "%s | Maker: %s | Taker: %s | Fee: VERIFIED",
-            symbol,
-            maker,
-            taker
-        )
-
-        return True
-
-    except Exception as error:
-
-        previous = fee_cache.get(symbol)
-
-        if previous and previous.get("maker") is not None:
-
-            previous["status"] = "STALE"
-
-        else:
-
-            fee_cache[symbol] = {
-                "maker": None,
-                "taker": None,
-                "status": "UNVERIFIED",
-                "updated": None
-            }
-
-        logger.warning(
-            "%s fee retrieval failed: %s",
-            symbol,
-            error
-        )
-
-        return False
-
-
-async def refresh_fees(exchange):
-
-    successful = 0
-    failed = 0
-
-    logger.info(
-        "Starting fee verification for test markets"
-    )
-
-    for symbol in TEST_SYMBOLS:
-
-        result = await retrieve_one_fee(
-            exchange,
-            symbol
-        )
-
-        if result:
-            successful += 1
-        else:
-            failed += 1
-
-    timestamp = utc_now()
-
-    update_status(
-        last_fee_scan=timestamp
-    )
-
-    logger.info(
-        "FEE VERIFICATION FINISHED | "
-        "Verified: %s | Failed: %s",
-        successful,
-        failed
-    )
-
-    return successful, failed
-
-
-async def fee_scanner(exchange):
-
-    logger.info("MATU fee scanner started")
-
-    while True:
-
-        successful, failed = await refresh_fees(
-            exchange
-        )
-
-        if failed:
-            await asyncio.sleep(FEE_RETRY_SECONDS)
-        else:
-            await asyncio.sleep(FEE_REFRESH_SECONDS)
-
-
-# =========================================================
-# MATU ENGINE
-# =========================================================
-
-async def run_matu():
-
-    exchange = create_exchange()
-
-    queue = asyncio.Queue(maxsize=100)
-
-    telegram_task = asyncio.create_task(
-        telegram_worker(queue)
-    )
-
-    try:
-
-        logger.info("MATU ENGINE STARTING")
-        logger.info("Loading Bitget Spot markets")
-
-        await exchange.load_markets()
-
-        logger.info(
-            "Bitget markets loaded: %s",
-            len(exchange.markets)
-        )
-
-        for symbol in TEST_SYMBOLS:
-
-            market = exchange.markets.get(symbol)
-
-            if not market:
-
-                logger.error(
-                    "%s does not exist in Bitget market list",
-                    symbol
-                )
-
-                continue
-
-            logger.info(
-                "%s | Spot: %s | Active: %s",
-                symbol,
-                market.get("spot"),
-                market.get("active")
-            )
-
-        update_status(
-            scanner="RUNNING",
-            last_error=None
-        )
-
-        # Retrieve fees once before the first price cycle.
-        await refresh_fees(exchange)
-
-        await asyncio.gather(
-            price_scanner(
-                exchange,
-                queue
-            ),
-            fee_scanner(exchange)
-        )
-
-    finally:
-
-        telegram_task.cancel()
-
-        try:
-            await telegram_task
-        except asyncio.CancelledError:
-            pass
-
-        await exchange.close()
-
-
-# =========================================================
-# BACKGROUND RESTART PROTECTION
-# =========================================================
-
-def scanner_worker():
-
-    logger.info("MATU background scanner started")
-
-    while True:
-
-        try:
-            asyncio.run(run_matu())
-
-        except Exception as error:
-
-            logger.exception(
-                "MATU ENGINE STOPPED - RESTARTING"
-            )
-
-            update_status(
-                scanner="RESTARTING",
-                last_error=str(error)
-            )
-
-            time.sleep(5)
-
-
-# =========================================================
-# START SCANNER ONCE
-# =========================================================
-
-scanner_started = False
-scanner_start_lock = threading.Lock()
-
-
-def start_scanner():
-
-    global scanner_started
-
-    with scanner_start_lock:
-
-        if scanner_started:
-            return
-
-        scanner_started = True
-
-        thread = threading.Thread(
-            target=scanner_worker,
-            name="MATU-Scanner",
-            daemon=True
-        )
-
-        thread.start()
-
-        logger.info("MATU scanner thread launched")
-
-
-start_scanner()
-
-
-# =========================================================
-# LOCAL RUN
-# =========================================================
 
 if __name__ == "__main__":
-
-    port = int(os.getenv("PORT", "10000"))
-
-    app.run(
-        host="0.0.0.0",
-        port=port,
-        debug=False,
-        use_reloader=False
-    )
+    start_background_scanner()
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
