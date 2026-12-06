@@ -519,9 +519,9 @@ def evaluate_route(route, books, tickers):
         spent_asset = source
         balances[spent_asset] = max(0.0, balances.get(spent_asset, 0.0) - (float(leg["qty"]) if leg["side"] == "sell" else leg["notional"]))
         balances[target] = balances.get(target, 0.0) + leg["net_received"]
-        # Preserve unused source input, including precision and quote dust.
-        if leg["remainder"] > EPSILON:
-            balances[source] = balances.get(source, 0.0) + leg["remainder"]
+        # IMPORTANT: the unspent remainder is ALREADY left in balances because
+        # we subtract only the amount actually spent above. Adding leg["remainder"]
+        # again would double-count precision/quote dust and fabricate portfolio value.
         legs.append(leg)
         amount = leg["net_received"]
 
@@ -543,6 +543,7 @@ def evaluate_route(route, books, tickers):
     return {
         "route": " -> ".join(route), "status": status, "fully_validated": fully_validated,
         "net_profit_pct": pct, "net_profit_usdt": pnl, "final_portfolio_usdt": total,
+        "cycle_final_asset": start_asset, "cycle_final_amount": amount,
         "start_amount": start_amount, "starting_asset": start_asset,
         "legs": legs, "final_balances": values,
     }
@@ -705,7 +706,11 @@ def scan_once():
                 f"| bookAge={leg['book_age']:.2f}s "
                 f"| slip={leg['slippage_pct']:.4f}% | leg={leg['leg_status']}"
             )
-        lines.append("  FINAL PORTFOLIO BALANCES (TICKER MARK-TO-MARKET):")
+        lines.append(
+            f"  FINAL CYCLE ASSET: {item['cycle_final_amount']:.12g} {item['cycle_final_asset']} "
+            f"(starting amount: {item['start_amount']:.12g} {item['starting_asset']})"
+        )
+        lines.append("  FINAL PORTFOLIO BALANCES (TICKER MARK-TO-MARKET; NO DUST DOUBLE-COUNTING):")
         for asset, val in item["final_balances"].items():
             lines.append(f"    {asset}: {val['amount']:.12g} (~{val['value_usdt']:.8f} USDT)")
     lines.extend(["", "BEST FULLY VALIDATED CANDIDATE:"])
@@ -723,7 +728,9 @@ def scan_once():
         "- Fee lookups are deliberately rate-limited and rotated. A route is never called qualified without verified fees on all 3 pairs.",
         "- Bitget minTradeUSDT, CCXT quantity minimums and precision are checked for deep-verified legs.",
         "- Fees are estimated as deducted from the received asset; actual account fee currency/discounts require live fill/account confirmation.",
+        "- Unspent precision/quote remainders stay in their asset balances exactly once; they are never added twice.",
         "- Residual balances are valued using ticker conversion paths; mark-to-market does not guarantee dust can be liquidated.",
+        "- Final cycle-asset amount is shown separately from total portfolio valuation.",
         "- This is a read-only simulation. It does not place orders, guarantee fills, or move funds.",
         "- The five-second interval is a target; a full scan can take longer if API responses or rate limits require it.",
     ])
