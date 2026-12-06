@@ -302,12 +302,17 @@ def check_minimums(symbol, order_amount, quote_notional):
             f"Below minimum order value: {quote_notional:.12g} < {float(min_cost):.12g}"
         )
 
+    quantity_status = "PASS" if min_amount is not None else "NOT_PROVIDED"
+    value_status = "PASS" if min_cost is not None else "NOT_PROVIDED"
     return {
-        "minimum_quantity_status": "PASS" if min_amount is not None else "NOT_PROVIDED",
+        "minimum_quantity_status": quantity_status,
         "minimum_quantity": min_amount,
-        "minimum_order_value_status": "PASS" if min_cost is not None else "NOT_PROVIDED",
+        "minimum_order_value_status": value_status,
         "minimum_order_value": min_cost,
         "quantity_precision_status": "PASS",
+        "exchange_minimums_fully_confirmed": (
+            quantity_status == "PASS" and value_status == "PASS"
+        ),
     }
 
 
@@ -447,7 +452,7 @@ def convert_with_book(amount_in, source, target, symbol, book, fee_rate):
 def starting_amount_for_asset(asset, books):
     """Value each starting asset at the same USDT-equivalent capital."""
     if asset == "USDT":
-        return START_CAPITAL_USDT, START_CAPITAL_USDT
+        return START_CAPITAL_USDT, 1.0
 
     symbol = symbol_for_conversion(asset, "USDT")
     if not symbol:
@@ -483,9 +488,49 @@ def starting_amount_for_asset(asset, books):
     return START_CAPITAL_USDT / usdt_per_asset, usdt_per_asset
 
 
+def conservative_asset_value_usdt(asset, amount, books):
+    """
+    Conservative top-of-book mark-to-market in USDT.
+    This is an estimate, not a guarantee that a small balance can be liquidated.
+    """
+    if amount <= EPSILON:
+        return 0.0
+    if asset == "USDT":
+        return amount
+
+    symbol = symbol_for_conversion(asset, "USDT")
+    if not symbol or symbol not in books:
+        raise ValueError(f"No USDT valuation market/book for leftover {asset}")
+
+    book, age = books[symbol]
+    if age is None or age > MAX_DATA_AGE_SECONDS:
+        raise ValueError(f"Stale or timestamp-unavailable valuation book for {asset}")
+
+    market = exchange.market(symbol)
+    base, quote = market["base"], market["quote"]
+    bids, asks = book.get("bids") or [], book.get("asks") or []
+    fee_rate = fees.get(symbol)
+    if fee_rate is None or fee_status.get(symbol) != "VERIFIED":
+        raise ValueError(f"Fee is not verified for leftover valuation market {symbol}")
+
+    if base == asset and quote == "USDT":
+        if not bids:
+            raise ValueError(f"No bids for leftover valuation market {symbol}")
+        return amount * float(bids[0][0]) * (1.0 - fee_rate)
+
+    if base == "USDT" and quote == asset:
+        if not asks:
+            raise ValueError(f"No asks for leftover valuation market {symbol}")
+        return (amount / float(asks[0][0])) * (1.0 - fee_rate)
+
+    raise ValueError(f"{symbol} cannot value {asset} in USDT")
+
+
 def evaluate_route(route, books, start_amount, start_value_usdt, start_price_usdt):
-    amount = start_amount
+    amount_to_next_leg = start_amount
+    balances = {route[0]: start_amount}
     legs = []
+
     for leg_number, (source, target) in enumerate(zip(route, route[1:]), 1):
         symbol = symbol_for_conversion(source, target)
         if not symbol:
@@ -494,48 +539,81 @@ def evaluate_route(route, books, start_amount, start_value_usdt, start_price_usd
             raise ValueError(f"Fee not verified for {symbol}")
         if symbol not in books:
             raise ValueError(f"No live order book for {symbol}")
+
         book, age = books[symbol]
         if age is None:
             raise ValueError(f"Exchange timestamp unavailable for {symbol}")
         if age > MAX_DATA_AGE_SECONDS:
             raise ValueError(f"Stale order book for {symbol}: {age:.2f}s")
 
-        leg = convert_with_book(amount, source, target, symbol, book, fees[symbol])
+        leg = convert_with_book(amount_to_next_leg, source, target, symbol, book, fees[symbol])
         leg["leg_number"] = leg_number
         leg["order_book_age_seconds"] = round(age, 3)
         leg["order_book_freshness_status"] = "PASS"
         leg["fee_verification_status"] = "PASS"
-        legs.append(leg)
-        amount = leg["net_output"]
 
-    profit_asset = amount - start_amount
-    profit_pct = profit_asset / start_amount * 100.0
-    profit_usdt_estimate = profit_asset * start_price_usdt
-    final_value_usdt_estimate = amount * start_price_usdt
-    all_legs_pass = len(legs) == 3 and all(
+        market = exchange.market(symbol)
+        source_spent = (
+            leg["order_amount"] if source == market["base"]
+            else leg["quote_notional"]
+        )
+        balances[source] = max(0.0, balances.get(source, 0.0) - source_spent)
+        balances[target] = balances.get(target, 0.0) + leg["net_output"]
+
+        leg["source_amount_spent"] = source_spent
+        leg["source_balance_remaining"] = balances[source]
+        legs.append(leg)
+        amount_to_next_leg = leg["net_output"]
+
+    balance_values = {}
+    total_final_value_usdt = 0.0
+    for asset, balance in balances.items():
+        if balance <= EPSILON:
+            continue
+        value = conservative_asset_value_usdt(asset, balance, books)
+        balance_values[asset] = {"amount": balance, "value_usdt": value}
+        total_final_value_usdt += value
+
+    net_profit_usdt = total_final_value_usdt - start_value_usdt
+    profit_pct = net_profit_usdt / start_value_usdt * 100.0 if start_value_usdt > 0 else -100.0
+
+    all_leg_checks_pass = len(legs) == 3 and all(
         leg["leg_validation"] == "PASS"
         and leg["fee_verification_status"] == "PASS"
         and leg["order_book_freshness_status"] == "PASS"
         for leg in legs
     )
+    all_minimums_confirmed = all(
+        leg["exchange_minimums_fully_confirmed"] for leg in legs
+    )
+    fully_validated = all_leg_checks_pass and all_minimums_confirmed
+
+    if not all_leg_checks_pass:
+        status = "VALIDATION_FAILED"
+    elif not all_minimums_confirmed:
+        status = "VALIDATION_INCOMPLETE"
+    elif profit_pct >= MIN_NET_PROFIT_PCT:
+        status = "PROFITABLE"
+    else:
+        status = "NOT_PROFITABLE"
+
     return {
         "route": " -> ".join(route),
         "starting_asset": route[0],
         "start_amount": start_amount,
         "start_value_usdt": start_value_usdt,
         "start_price_usdt": start_price_usdt,
-        "final_amount": amount,
-        "final_value_usdt_estimate": final_value_usdt_estimate,
-        "net_profit_asset": profit_asset,
-        "net_profit_usdt_estimate": profit_usdt_estimate,
+        "final_amount": amount_to_next_leg,
+        "final_balances": balances,
+        "final_balance_valuations": balance_values,
+        "final_portfolio_value_usdt": total_final_value_usdt,
+        "net_profit_usdt_estimate": net_profit_usdt,
         "net_profit_pct": profit_pct,
         "legs": legs,
-        "all_three_legs_validated": all_legs_pass,
-        "status": (
-            "PROFITABLE"
-            if all_legs_pass and profit_pct >= MIN_NET_PROFIT_PCT
-            else "NOT_PROFITABLE"
-        ),
+        "all_three_legs_validated": all_leg_checks_pass,
+        "all_exchange_minimums_confirmed": all_minimums_confirmed,
+        "fully_validated": fully_validated,
+        "status": status,
     }
 
 
@@ -553,7 +631,8 @@ def build_report(snapshot):
         f"Directed routes tested: {snapshot['directed_routes_tested']}",
         f"Starting capital per route: {START_CAPITAL_USDT:.4f} USDT equivalent",
         f"Profitable routes above threshold ({MIN_NET_PROFIT_PCT:.4f}%): {snapshot['profitable_routes']}",
-        f"Routes passing all three leg validations: {snapshot['fully_validated_routes']}",
+        f"Routes fully validated (all checks + exchange minimums supplied): {snapshot['fully_validated_routes']}",
+        f"Routes with unavailable exchange minimum data: {snapshot['incomplete_validation_routes']}",
         "",
         "STARTING AMOUNTS (MIDPOINT VALUATION):",
     ]
@@ -591,9 +670,9 @@ def build_report(snapshot):
 
         lines.append(
             f"{item['route']} | {item['status']} "
-            f"| Net={item['net_profit_pct']:.5f}% "
-            f"| Profit={item['net_profit_asset']:.12g} {item['starting_asset']} "
-            f"(~{item['net_profit_usdt_estimate']:.8f} USDT)"
+            f"| Portfolio net={item['net_profit_pct']:.5f}% "
+            f"| P/L={item['net_profit_usdt_estimate']:.8f} USDT "
+            f"| final portfolio={item['final_portfolio_value_usdt']:.8f} USDT"
         )
         for leg in item["legs"]:
             lines.append(
@@ -613,13 +692,19 @@ def build_report(snapshot):
                 f"| netReceived={leg['net_output']:.12g} {leg['to']} "
                 f"| remainder={leg['rounding_or_unspent_remainder']:.12g}"
             )
+        lines.append("  FINAL PORTFOLIO BALANCES (LEFTOVERS INCLUDED):")
+        for asset, balance_info in item.get("final_balance_valuations", {}).items():
+            lines.append(
+                f"    {asset}: {balance_info['amount']:.12g} "
+                f"(~{balance_info['value_usdt']:.8f} USDT)"
+            )
 
     best = snapshot["best_opportunity"]
     lines.extend(["", "BEST OPPORTUNITY:"])
     if best:
         lines.append(
             f"{best['route']} | {best['net_profit_pct']:.5f}% "
-            f"| ~{best['net_profit_usdt_estimate']:.8f} USDT estimated net profit"
+            f"| ~{best['net_profit_usdt_estimate']:.8f} USDT estimated portfolio net profit"
         )
     else:
         lines.append("NO QUALIFIED OPPORTUNITY - no route cleared the net-profit threshold.")
@@ -627,11 +712,13 @@ def build_report(snapshot):
     lines.extend([
         "",
         "IMPORTANT EXECUTION NOTES:",
-        "â¢ All three legs are simulations using fetched order books; MATU places no orders.",
-        "â¢ Fees are conservatively deducted from each leg's received asset.",
-        "â¢ Actual fee currency can depend on Bitget account fee-token/discount settings.",
-        "â¢ Minimum limits are checked when Bitget/CCXT provides them; NOT_PROVIDED is disclosed.",
-        "â¢ A read-only scan cannot guarantee a future fill or preserve prices after the scan.",
+        "• All three legs are simulations using fetched order books; MATU places no orders.",
+        "• Fees are conservatively deducted from each leg's received asset; account fee currency is not verified.",
+        "• Profit includes leftover balances valued at conservative top-of-book USDT prices.",
+        "• Leftover valuation is mark-to-market only; tiny balances may not be independently liquidatable.",
+        "• Actual fee currency can depend on Bitget account fee-token/discount settings.",
+        "• Minimum limits are checked when Bitget/CCXT provides them; NOT_PROVIDED is disclosed.",
+        "• A read-only scan cannot guarantee a future fill or preserve prices after the scan.",
     ])
     return lines
 
@@ -725,11 +812,15 @@ def scan_once():
     profitable = [
         item for item in route_results
         if item.get("status") == "PROFITABLE"
-        and item.get("all_three_legs_validated") is True
+        and item.get("fully_validated") is True
     ]
     fully_validated = [
         item for item in route_results
-        if item.get("all_three_legs_validated") is True
+        if item.get("fully_validated") is True
+    ]
+    incomplete_validation = [
+        item for item in route_results
+        if item.get("status") == "VALIDATION_INCOMPLETE"
     ]
     best = max(profitable, key=lambda item: item["net_profit_pct"]) if profitable else None
 
@@ -751,6 +842,7 @@ def scan_once():
         "best_opportunity": best,
         "profitable_routes": len(profitable),
         "fully_validated_routes": len(fully_validated),
+        "incomplete_validation_routes": len(incomplete_validation),
         "note": (
             "Read-only simulation. Precision-adjusted order quantities are used in "
             "the book calculation. Fees are deducted from received assets as a "
@@ -771,8 +863,10 @@ def scan_once():
 
     report_lines = build_report(snapshot)
     report_text = "\n".join(report_lines)
-    log.info("Completed cycle #%s | routes=%s | fully_validated=%s | profitable=%s",
-             cycle, len(route_results), len(fully_validated), len(profitable))
+    log.info(
+        "Completed cycle #%s | routes=%s | fully_validated=%s | incomplete_validation=%s | profitable=%s",
+        cycle, len(route_results), len(fully_validated), len(incomplete_validation), len(profitable)
+    )
     if SEND_CYCLE_REPORTS:
         delivered = send_telegram_report(report_lines)
         with state_lock:
@@ -845,7 +939,8 @@ def status():
             "triangles_discovered": state.get("routes_discovered", 0) // 6,
             "directed_routes_discovered": state.get("routes_discovered", 0),
             "profitable_routes": sum(
-                1 for route in state["routes"] if route.get("status") == "PROFITABLE"
+                1 for route in state["routes"]
+                if route.get("status") == "PROFITABLE" and route.get("fully_validated") is True
             ),
             "last_error": state["last_error"],
             "telegram_last_delivery": state.get("telegram_last_delivery"),
