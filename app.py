@@ -4,646 +4,629 @@ import time
 import asyncio
 import logging
 import threading
-from datetime import datetime, timezone
-
 import requests
+
 import ccxt.async_support as ccxt
 from flask import Flask, jsonify
 
-# ============================================================
-# MATU - CONTINUOUS BITGET BTC/USDT SCANNER
-# Independent price and fee workers
-# READ-ONLY - NO ORDERS - NO WITHDRAWALS
-# ============================================================
 
-app = Flask(__name__)
+# =========================================================
+# MATU - BITGET BTC/USDT CONTINUOUS SCANNER
+# READ-ONLY TEST VERSION
+# =========================================================
 
-# ---------------- CONFIGURATION ----------------
+APP_NAME = "MATU"
 
 SYMBOL = "BTC/USDT"
 
-TRADE_SIZE_USDT = float(
-    os.getenv("TRADE_SIZE_USDT", "20")
+SCAN_INTERVAL_SECONDS = max(
+    5,
+    int(os.getenv("SCAN_INTERVAL_SECONDS", "5"))
 )
 
-SCAN_INTERVAL = max(
-    2, int(os.getenv("SCAN_INTERVAL_SECONDS", "5"))
+FEE_REFRESH_SECONDS = max(
+    30,
+    int(os.getenv("FEE_REFRESH_SECONDS", "300"))
 )
 
-FEE_REFRESH_INTERVAL = max(
-    60, int(os.getenv("FEE_REFRESH_SECONDS", "900"))
+FEE_RETRY_SECONDS = max(
+    30,
+    int(os.getenv("FEE_RETRY_SECONDS", "60"))
 )
-
-FEE_RETRY_INTERVAL = 60
 
 ORDER_BOOK_LIMIT = 20
 
-MIN_NET_PROFIT_USDT = float(
-    os.getenv("MIN_NET_PROFIT_USDT", "0.01")
-)
-
-ALERT_COOLDOWN = 1800
-
 BITGET_API_KEY = os.getenv("BITGET_API_KEY", "")
 BITGET_SECRET = os.getenv("BITGET_SECRET", "")
-BITGET_PASSPHRASE = os.getenv(
-    "BITGET_PASSPHRASE",
-    os.getenv("BITGET_PASSWORD", "")
+BITGET_PASSPHRASE = (
+    os.getenv("BITGET_PASSPHRASE")
+    or os.getenv("BITGET_PASSWORD")
+    or ""
 )
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-CHAT_ID = os.getenv(
-    "TELEGRAM_CHAT_ID",
-    os.getenv("CHAT_ID", "")
+
+TELEGRAM_CHAT_ID = (
+    os.getenv("TELEGRAM_CHAT_ID")
+    or os.getenv("CHAT_ID")
+    or ""
 )
 
-# ---------------- LOGGING ----------------
+
+# =========================================================
+# LOGGING
+# =========================================================
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-log = logging.getLogger("MATU")
+logger = logging.getLogger(APP_NAME)
 
-# ---------------- SHARED STATE ----------------
 
-state_lock = threading.Lock()
+# =========================================================
+# FLASK
+# =========================================================
+
+app = Flask(__name__)
+
+status_lock = threading.Lock()
 
 status = {
-    "bot": "STARTING",
-    "exchange": "BITGET",
+    "application": APP_NAME,
+    "exchange": "Bitget",
     "symbol": SYMBOL,
+    "mode": "READ-ONLY",
+    "scanner": "STARTING",
     "scan_count": 0,
+    "last_scan": None,
     "bid": None,
     "ask": None,
     "spread_pct": None,
-    "maker_fee": None,
+    "fee_status": "NOT CHECKED",
     "taker_fee": None,
-    "fee_status": "NOT VERIFIED",
-    "fee_last_updated": None,
-    "last_scan": None,
-    "last_error": None,
-    "simulated_profit": None
+    "maker_fee": None,
+    "last_fee_update": None,
+    "last_error": None
 }
 
-# ---------------- STATUS HELPERS ----------------
 
 def update_status(**kwargs):
-    with state_lock:
+    with status_lock:
         status.update(kwargs)
 
 
 def get_status():
-    with state_lock:
+    with status_lock:
         return dict(status)
 
 
-# ---------------- TELEGRAM ----------------
-
-def telegram_send(message):
-    if not BOT_TOKEN or not CHAT_ID:
-        return False
-
-    try:
-        response = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": CHAT_ID,
-                "text": message
-            },
-            timeout=10
-        )
-
-        response.raise_for_status()
-        return True
-
-    except Exception as error:
-        log.error("Telegram error: %s", error)
-        return False
-
-
-async def notify(message):
-    # Prevent synchronous Telegram requests blocking market scanning.
-    await asyncio.to_thread(telegram_send, message)
-
-
-# ---------------- ORDER BOOK CALCULATIONS ----------------
-
-def simulate_buy(asks, usdt_amount):
-
-    remaining = usdt_amount
-    total_btc = 0.0
-    total_spent = 0.0
-
-    for price, amount in asks:
-
-        if price <= 0 or amount <= 0:
-            continue
-
-        spend = min(remaining, price * amount)
-
-        total_btc += spend / price
-        total_spent += spend
-        remaining -= spend
-
-        if remaining <= 1e-8:
-            break
-
-    if remaining > 1e-8 or total_btc <= 0:
-        return None
-
-    return {
-        "btc": total_btc,
-        "spent": total_spent,
-        "average": total_spent / total_btc
-    }
-
-
-def simulate_sell(bids, btc_amount):
-
-    remaining = btc_amount
-    total_usdt = 0.0
-
-    for price, amount in bids:
-
-        if price <= 0 or amount <= 0:
-            continue
-
-        filled = min(remaining, amount)
-
-        total_usdt += filled * price
-        remaining -= filled
-
-        if remaining <= 1e-12:
-            break
-
-    if remaining > 1e-8:
-        return None
-
-    return total_usdt
-
-
-def calculate_result(book, taker_fee):
-
-    buy = simulate_buy(
-        book["asks"],
-        TRADE_SIZE_USDT
-    )
-
-    if buy is None:
-        return None
-
-    btc_after_fee = buy["btc"] * (1 - taker_fee)
-
-    sell_gross = simulate_sell(
-        book["bids"],
-        btc_after_fee
-    )
-
-    if sell_gross is None:
-        return None
-
-    final_usdt = sell_gross * (1 - taker_fee)
-
-    profit = final_usdt - TRADE_SIZE_USDT
-
-    return {
-        "buy_average": buy["average"],
-        "btc_bought": buy["btc"],
-        "sell_gross": sell_gross,
-        "final_usdt": final_usdt,
-        "profit": profit,
-        "roi_pct": profit / TRADE_SIZE_USDT * 100
-    }
-
-
-# ============================================================
-# PRICE SCANNER - RUNS INDEPENDENTLY
-# ============================================================
-
-async def price_scanner(exchange):
-
-    scan_count = 0
-    last_alert_time = 0
-
-    log.info(
-        "PRICE SCANNER STARTED | Interval: %s seconds",
-        SCAN_INTERVAL
-    )
-
-    while True:
-
-        cycle_start = time.monotonic()
-
-        try:
-
-            # Fetch live order book
-            book = await exchange.fetch_order_book(
-                SYMBOL,
-                limit=ORDER_BOOK_LIMIT
-            )
-
-            bids = book.get("bids", [])
-            asks = book.get("asks", [])
-
-            if not bids or not asks:
-                raise RuntimeError("Empty order book")
-
-            bid = float(bids[0][0])
-            ask = float(asks[0][0])
-
-            if bid <= 0 or ask <= 0 or bid > ask:
-                raise RuntimeError("Invalid order book prices")
-
-            spread = ask - bid
-            spread_pct = spread / ask * 100
-
-            scan_count += 1
-
-            current = get_status()
-
-            # Use fees only when independently verified
-            result = None
-
-            if (
-                current["fee_status"] == "VERIFIED"
-                and current["taker_fee"] is not None
-            ):
-
-                result = calculate_result(
-                    book,
-                    float(current["taker_fee"])
-                )
-
-            profit = result["profit"] if result else None
-
-            update_status(
-                bot="RUNNING",
-                scan_count=scan_count,
-                bid=bid,
-                ask=ask,
-                spread_pct=spread_pct,
-                last_scan=datetime.now(
-                    timezone.utc
-                ).isoformat(),
-                simulated_profit=profit,
-                last_error=None
-            )
-
-            # Log EVERY successful scan
-            if result is not None:
-
-                log.info(
-                    "SCAN #%s | BTC/USDT | "
-                    "Bid: %.2f | Ask: %.2f | "
-                    "Spread: %.6f%% | "
-                    "Net: $%.6f | ROI: %.5f%%",
-                    scan_count,
-                    bid,
-                    ask,
-                    spread_pct,
-                    result["profit"],
-                    result["roi_pct"]
-                )
-
-                # Telegram alert with cooldown
-                if (
-                    result["profit"] >= MIN_NET_PROFIT_USDT
-                    and time.monotonic() - last_alert_time
-                    >= ALERT_COOLDOWN
-                ):
-
-                    await notify(
-                        "MATU POSITIVE SIMULATION\n"
-                        "Bitget BTC/USDT\n"
-                        f"Bid: ${bid:.2f}\n"
-                        f"Ask: ${ask:.2f}\n"
-                        f"Net simulated result: "
-                        f"${result['profit']:.4f}\n"
-                        f"ROI: {result['roi_pct']:.4f}%\n"
-                        "READ-ONLY. Not an execution guarantee."
-                    )
-
-                    last_alert_time = time.monotonic()
-
-            else:
-
-                log.info(
-                    "SCAN #%s | BTC/USDT | "
-                    "Bid: %.2f | Ask: %.2f | "
-                    "Spread: %.6f%% | "
-                    "Fees: UNVERIFIED or insufficient depth",
-                    scan_count,
-                    bid,
-                    ask,
-                    spread_pct
-                )
-
-        except asyncio.CancelledError:
-            raise
-
-        except Exception as error:
-
-            log.exception(
-                "PRICE SCAN FAILED | Cycle: %s",
-                scan_count + 1
-            )
-
-            update_status(
-                last_error=str(error)
-            )
-
-        elapsed = time.monotonic() - cycle_start
-
-        await asyncio.sleep(
-            max(0.1, SCAN_INTERVAL - elapsed)
-        )
-
-
-# ============================================================
-# FEE SCANNER - RUNS INDEPENDENTLY
-# ============================================================
-
-async def fee_scanner(exchange):
-
-    if not all([
-        BITGET_API_KEY,
-        BITGET_SECRET,
-        BITGET_PASSPHRASE
-    ]):
-
-        log.warning(
-            "Fee scanner: credentials missing. "
-            "Price scanner will continue."
-        )
-
-        update_status(
-            fee_status="UNVERIFIED"
-        )
-
-        return
-
-    last_notification = None
-
-    log.info("INDEPENDENT FEE SCANNER STARTED")
-
-    while True:
-
-        try:
-
-            log.info(
-                "Retrieving authenticated Bitget fees"
-            )
-
-            fee_data = await exchange.fetch_trading_fee(
-                SYMBOL
-            )
-
-            maker = fee_data.get("maker")
-            taker = fee_data.get("taker")
-
-            if maker is None or taker is None:
-                raise ValueError("Fee data incomplete")
-
-            maker = float(maker)
-            taker = float(taker)
-
-            if not (
-                0 <= maker < 1
-                and 0 <= taker < 1
-            ):
-                raise ValueError("Invalid fee values")
-
-            update_status(
-                maker_fee=maker,
-                taker_fee=taker,
-                fee_status="VERIFIED",
-                fee_last_updated=datetime.now(
-                    timezone.utc
-                ).isoformat()
-            )
-
-            log.info(
-                "ACTUAL FEES VERIFIED | "
-                "Maker: %.6f%% | Taker: %.6f%%",
-                maker * 100,
-                taker * 100
-            )
-
-            if last_notification != "VERIFIED":
-
-                await notify(
-                    "MATU FEE VERIFICATION\n"
-                    "Exchange: Bitget\n"
-                    f"Pair: {SYMBOL}\n"
-                    f"Maker: {maker * 100:.6f}%\n"
-                    f"Taker: {taker * 100:.6f}%\n"
-                    "Source: Authenticated account fee API."
-                )
-
-                last_notification = "VERIFIED"
-
-            # Normal fee refresh interval
-            await asyncio.sleep(FEE_REFRESH_INTERVAL)
-
-        except asyncio.CancelledError:
-            raise
-
-        except Exception as error:
-
-            log.exception(
-                "FEE RETRIEVAL FAILED"
-            )
-
-            # Do not use stale or estimated fees for profit claims
-            update_status(
-                maker_fee=None,
-                taker_fee=None,
-                fee_status="UNVERIFIED",
-                simulated_profit=None,
-                last_error=str(error)
-            )
-
-            if last_notification != "UNVERIFIED":
-
-                await notify(
-                    "MATU FEE WARNING\n"
-                    "Actual fees unavailable.\n"
-                    "Price scanning continues.\n"
-                    "Profit calculations paused."
-                )
-
-                last_notification = "UNVERIFIED"
-
-            # Retry independently without stopping price scanning
-            await asyncio.sleep(FEE_RETRY_INTERVAL)
-
-
-# ============================================================
-# MAIN ASYNC ENGINE
-# ============================================================
-
-async def run_matu():
-
-    exchange = ccxt.bitget({
-
-        "apiKey": BITGET_API_KEY,
-        "secret": BITGET_SECRET,
-        "password": BITGET_PASSPHRASE,
-
-        "enableRateLimit": True,
-        "timeout": 15000,
-
-        "options": {
-            "defaultType": "spot"
-        }
-    })
-
-    tasks = []
-
-    try:
-
-        log.info("MATU ENGINE STARTING")
-        log.info("Loading Bitget spot markets")
-
-        await exchange.load_markets()
-
-        if SYMBOL not in exchange.markets:
-            raise RuntimeError(
-                f"{SYMBOL} not available on Bitget spot"
-            )
-
-        log.info(
-            "BTC/USDT market loaded successfully"
-        )
-
-        update_status(
-            bot="RUNNING",
-            last_error=None
-        )
-
-        await notify(
-            "MATU STARTED\n"
-            "Exchange: Bitget\n"
-            "Market: BTC/USDT\n"
-            "Mode: READ-ONLY\n"
-            "Continuous price scanning enabled."
-        )
-
-        # Independent tasks share one rate-limited exchange
-        tasks = [
-            asyncio.create_task(
-                price_scanner(exchange),
-                name="MATU-PRICE-SCANNER"
-            ),
-            asyncio.create_task(
-                fee_scanner(exchange),
-                name="MATU-FEE-SCANNER"
-            )
-        ]
-
-        await asyncio.gather(*tasks)
-
-    finally:
-
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-
-        if tasks:
-            await asyncio.gather(
-                *tasks,
-                return_exceptions=True
-            )
-
-        await exchange.close()
-
-        log.warning("MATU exchange connection closed")
-
-
-# ============================================================
-# AUTOMATIC ENGINE RECOVERY
-# ============================================================
-
-def scanner_worker():
-
-    while True:
-
-        try:
-
-            log.info("MATU background scanner started")
-
-            asyncio.run(run_matu())
-
-            log.warning(
-                "MATU engine exited unexpectedly"
-            )
-
-        except Exception as error:
-
-            log.exception(
-                "MATU ENGINE CRASHED: %s",
-                error
-            )
-
-        update_status(
-            bot="RECONNECTING"
-        )
-
-        log.warning(
-            "MATU restarting in 10 seconds"
-        )
-
-        time.sleep(10)
-
-
-# ============================================================
-# FLASK HEALTH ENDPOINTS
-# ============================================================
-
 @app.route("/")
 def home():
-
     return jsonify({
-        "name": "MATU",
-        "status": get_status(),
-        "mode": "READ_ONLY"
+        "application": APP_NAME,
+        "message": "MATU Bitget scanner is running",
+        "mode": "READ-ONLY",
+        "status": get_status()
     })
 
 
 @app.route("/ping")
 def ping():
-
     return jsonify({
         "status": "OK",
-        "bot": "MATU"
+        "application": APP_NAME
     })
 
 
 @app.route("/status")
-def status_endpoint():
-
+def scanner_status():
     return jsonify(get_status())
 
 
-# ============================================================
-# START APPLICATION
-# ============================================================
+# =========================================================
+# TELEGRAM
+# =========================================================
+
+def send_telegram_sync(message):
+    if not BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        logger.warning("Telegram is not configured")
+        return False
+
+    url = (
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    )
+
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message
+    }
+
+    try:
+        response = requests.post(
+            url,
+            json=payload,
+            timeout=10
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        if not result.get("ok"):
+            logger.error("Telegram rejected message: %s", result)
+            return False
+
+        return True
+
+    except Exception as error:
+        logger.error("Telegram delivery failed: %s", error)
+        return False
+
+
+async def telegram_worker(queue):
+    logger.info("Telegram notification worker started")
+
+    while True:
+        message = await queue.get()
+
+        try:
+            await asyncio.to_thread(
+                send_telegram_sync,
+                message
+            )
+
+        except Exception as error:
+            logger.error(
+                "Telegram worker error: %s",
+                error
+            )
+
+        finally:
+            queue.task_done()
+
+
+def queue_telegram_message(queue, message):
+    try:
+        queue.put_nowait(message)
+
+    except asyncio.QueueFull:
+        logger.error(
+            "Telegram notification queue is full"
+        )
+
+
+# =========================================================
+# EXCHANGE CONFIGURATION
+# =========================================================
+
+def create_exchange():
+
+    config = {
+        "enableRateLimit": True,
+        "timeout": 15000,
+        "options": {
+            "defaultType": "spot"
+        }
+    }
+
+    if BITGET_API_KEY:
+        config["apiKey"] = BITGET_API_KEY
+
+    if BITGET_SECRET:
+        config["secret"] = BITGET_SECRET
+
+    if BITGET_PASSPHRASE:
+        config["password"] = BITGET_PASSPHRASE
+
+    return ccxt.bitget(config)
+
+
+# =========================================================
+# FEE MANAGEMENT
+# =========================================================
+
+fee_data = {
+    "status": "NOT CHECKED",
+    "maker": None,
+    "taker": None,
+    "last_update": None,
+    "next_attempt": 0
+}
+
+
+async def refresh_actual_fees(exchange):
+
+    now = time.monotonic()
+
+    if now < fee_data["next_attempt"]:
+        return
+
+    if not (
+        BITGET_API_KEY
+        and BITGET_SECRET
+        and BITGET_PASSPHRASE
+    ):
+        fee_data["status"] = "UNVERIFIED"
+
+        fee_data["next_attempt"] = (
+            now + FEE_RETRY_SECONDS
+        )
+
+        update_status(
+            fee_status="UNVERIFIED",
+            last_error="Bitget API credentials are incomplete"
+        )
+
+        logger.warning(
+            "Actual fee retrieval unavailable: "
+            "Bitget API credentials are incomplete"
+        )
+
+        return
+
+    logger.info(
+        "Retrieving actual Bitget trading fees for %s",
+        SYMBOL
+    )
+
+    try:
+        result = await exchange.fetch_trading_fee(SYMBOL)
+
+        maker = result.get("maker")
+        taker = result.get("taker")
+
+        if maker is None or taker is None:
+            raise ValueError(
+                "Bitget returned incomplete fee information"
+            )
+
+        maker = float(maker)
+        taker = float(taker)
+
+        if maker < 0 or taker < 0:
+            raise ValueError(
+                "Invalid negative fee returned by exchange"
+            )
+
+        fee_data["maker"] = maker
+        fee_data["taker"] = taker
+        fee_data["status"] = "VERIFIED"
+        fee_data["last_update"] = time.strftime(
+            "%Y-%m-%d %H:%M:%S UTC",
+            time.gmtime()
+        )
+
+        fee_data["next_attempt"] = (
+            now + FEE_REFRESH_SECONDS
+        )
+
+        update_status(
+            fee_status="VERIFIED",
+            maker_fee=maker,
+            taker_fee=taker,
+            last_fee_update=fee_data["last_update"],
+            last_error=None
+        )
+
+        logger.info(
+            "ACTUAL BITGET FEES | Maker: %.6f%% | Taker: %.6f%%",
+            maker * 100,
+            taker * 100
+        )
+
+    except Exception as error:
+
+        logger.exception(
+            "Actual Bitget fee retrieval failed"
+        )
+
+        # Preserve previously verified fees.
+        if fee_data["last_update"] is not None:
+            fee_data["status"] = "STALE"
+            displayed_status = "STALE"
+        else:
+            fee_data["status"] = "UNVERIFIED"
+            displayed_status = "UNVERIFIED"
+
+        fee_data["next_attempt"] = (
+            now + FEE_RETRY_SECONDS
+        )
+
+        update_status(
+            fee_status=displayed_status,
+            last_error=str(error)
+        )
+
+
+# =========================================================
+# PRICE SCANNER
+# =========================================================
+
+async def scan_btc_usdt(exchange, queue, scan_number):
+
+    try:
+        order_book = await exchange.fetch_order_book(
+            SYMBOL,
+            limit=ORDER_BOOK_LIMIT
+        )
+
+        bids = order_book.get("bids") or []
+        asks = order_book.get("asks") or []
+
+        if not bids or not asks:
+            raise ValueError(
+                "Order book returned no bid or ask prices"
+            )
+
+        bid = float(bids[0][0])
+        ask = float(asks[0][0])
+
+        if bid <= 0 or ask <= 0:
+            raise ValueError(
+                "Invalid BTC/USDT order book prices"
+            )
+
+        spread_pct = (
+            (bid - ask) / ask
+        ) * 100
+
+        timestamp = time.strftime(
+            "%Y-%m-%d %H:%M:%S UTC",
+            time.gmtime()
+        )
+
+        update_status(
+            scanner="RUNNING",
+            scan_count=scan_number,
+            last_scan=timestamp,
+            bid=bid,
+            ask=ask,
+            spread_pct=spread_pct,
+            last_error=None
+        )
+
+        logger.info(
+            "BTC/USDT SCAN #%s | Bid: %.2f | Ask: %.2f | Spread: %.6f%%",
+            scan_number,
+            bid,
+            ask,
+            spread_pct
+        )
+
+        # Refresh actual fees when due.
+        await refresh_actual_fees(exchange)
+
+        current_fee = fee_data["taker"]
+
+        if current_fee is not None:
+            fee_text = (
+                f"{current_fee * 100:.6f}%"
+            )
+        else:
+            fee_text = "UNAVAILABLE"
+
+        # This is a cost estimate, not a confirmed profit.
+        if current_fee is not None:
+            round_trip_cost = (
+                ((ask - bid) / ask) * 100
+                + (2 * current_fee * 100)
+            )
+
+            cost_text = (
+                f"{round_trip_cost:.6f}%"
+            )
+        else:
+            cost_text = "UNVERIFIED"
+
+        message = (
+            "MATU - BITGET SCAN UPDATE\n\n"
+            f"Cycle: #{scan_number}\n"
+            "Exchange: Bitget Spot\n"
+            f"Pair: {SYMBOL}\n\n"
+            f"Best Bid: ${bid:,.2f}\n"
+            f"Best Ask: ${ask:,.2f}\n"
+            f"Bid/Ask Spread: {spread_pct:.6f}%\n\n"
+            f"Actual Taker Fee: {fee_text}\n"
+            f"Fee Status: {fee_data['status']}\n"
+            f"Estimated Round-Trip Cost: {cost_text}\n\n"
+            f"Scan Time: {timestamp}\n"
+            "Mode: READ-ONLY"
+        )
+
+        queue_telegram_message(queue, message)
+
+        return True
+
+    except Exception as error:
+
+        logger.exception(
+            "BTC/USDT scan #%s failed",
+            scan_number
+        )
+
+        update_status(
+            scanner="RUNNING - RETRYING",
+            scan_count=scan_number,
+            last_error=str(error)
+        )
+
+        message = (
+            "MATU - SCAN ERROR\n\n"
+            f"Cycle: #{scan_number}\n"
+            "Exchange: Bitget Spot\n"
+            f"Pair: {SYMBOL}\n"
+            f"Error: {str(error)[:700]}\n\n"
+            "MATU will continue trying.\n"
+            "Mode: READ-ONLY"
+        )
+
+        queue_telegram_message(queue, message)
+
+        return False
+
+
+# =========================================================
+# CONTINUOUS SCANNER ENGINE
+# =========================================================
+
+async def run_matu():
+
+    exchange = create_exchange()
+
+    queue = asyncio.Queue(maxsize=100)
+
+    telegram_task = asyncio.create_task(
+        telegram_worker(queue)
+    )
+
+    scan_number = 0
+
+    try:
+
+        logger.info("MATU ENGINE STARTING")
+        logger.info("Loading Bitget spot markets")
+
+        await exchange.load_markets()
+
+        if SYMBOL not in exchange.markets:
+            raise ValueError(
+                f"{SYMBOL} is not available in Bitget markets"
+            )
+
+        logger.info(
+            "BTC/USDT market loaded successfully"
+        )
+
+        logger.info(
+            "PRICE SCANNER STARTED | Interval: %s seconds",
+            SCAN_INTERVAL_SECONDS
+        )
+
+        update_status(
+            scanner="RUNNING",
+            last_error=None
+        )
+
+        next_scan = asyncio.get_running_loop().time()
+
+        while True:
+
+            scan_number += 1
+
+            await scan_btc_usdt(
+                exchange,
+                queue,
+                scan_number
+            )
+
+            # Schedule the next cycle without overlapping scans.
+            next_scan += SCAN_INTERVAL_SECONDS
+
+            now = asyncio.get_running_loop().time()
+
+            delay = next_scan - now
+
+            if delay > 0:
+                await asyncio.sleep(delay)
+            else:
+                # If a request took longer than the interval,
+                # start another scan immediately.
+                next_scan = now
+
+    finally:
+
+        logger.warning(
+            "Closing Bitget exchange connection"
+        )
+
+        telegram_task.cancel()
+
+        try:
+            await telegram_task
+        except asyncio.CancelledError:
+            pass
+
+        await exchange.close()
+
+
+# =========================================================
+# BACKGROUND WORKER WITH RESTART PROTECTION
+# =========================================================
+
+def scanner_worker():
+
+    logger.info("MATU background scanner started")
+
+    while True:
+
+        try:
+            asyncio.run(run_matu())
+
+        except Exception as error:
+
+            logger.exception(
+                "MATU ENGINE STOPPED - RESTARTING"
+            )
+
+            update_status(
+                scanner="RESTARTING",
+                last_error=str(error)
+            )
+
+            time.sleep(5)
+
+
+# =========================================================
+# START BACKGROUND SCANNER
+# =========================================================
+
+scanner_started = False
+scanner_start_lock = threading.Lock()
+
+
+def start_scanner():
+
+    global scanner_started
+
+    with scanner_start_lock:
+
+        if scanner_started:
+            return
+
+        scanner_started = True
+
+        thread = threading.Thread(
+            target=scanner_worker,
+            name="MATU-Scanner",
+            daemon=True
+        )
+
+        thread.start()
+
+        logger.info(
+            "MATU background thread launched"
+        )
+
+
+# Start for both direct Python and Gunicorn deployments.
+start_scanner()
+
+
+# =========================================================
+# LOCAL RUN
+# =========================================================
 
 if __name__ == "__main__":
 
-    worker = threading.Thread(
-        target=scanner_worker,
-        name="MATU-BACKGROUND",
-        daemon=True
+    port = int(
+        os.getenv("PORT", "10000")
     )
-
-    worker.start()
 
     app.run(
         host="0.0.0.0",
-        port=int(os.getenv("PORT", "10000")),
-        threaded=True,
+        port=port,
+        debug=False,
         use_reloader=False
     )
