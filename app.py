@@ -19,6 +19,8 @@ APP_NAME = "MATU"
 SCAN_INTERVAL = max(5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5")))
 FEE_REFRESH_SECONDS = max(300, int(os.getenv("FEE_REFRESH_SECONDS", "3600")))
 FEE_RETRY_SECONDS = max(60, int(os.getenv("FEE_RETRY_SECONDS", "300")))
+SYMBOL_RULES_REFRESH_SECONDS = max(300, int(os.getenv("SYMBOL_RULES_REFRESH_SECONDS", "3600")))
+SYMBOL_RULES_RETRY_SECONDS = max(60, int(os.getenv("SYMBOL_RULES_RETRY_SECONDS", "300")))
 START_CAPITAL_USDT = max(
     1.0,
     float(os.getenv("START_CAPITAL_USDT", os.getenv("START_AMOUNT_USDT", "20")))
@@ -58,6 +60,9 @@ state = {
     "best_opportunity": None,
     "last_error": None,
     "telegram_last_delivery": None,
+    "symbol_rules_loaded": False,
+    "symbol_rules_count": 0,
+    "symbol_rules_last_error": None,
 }
 
 exchange = None
@@ -66,7 +71,12 @@ ROUTES = []
 fees = {}
 fee_status = {}
 last_fee_refresh = 0.0
+symbol_rules = {}
+last_symbol_rules_refresh = 0.0
+symbol_rules_last_error = None
 telegram_session = requests.Session()
+public_session = requests.Session()
+BITGET_SPOT_SYMBOLS_URL = "https://api.bitget.com/api/v2/spot/public/symbols"
 
 
 def utc_now():
@@ -172,11 +182,16 @@ def discover_routes():
 def load_markets():
     global market_symbols, ROUTES
     exchange.load_markets(reload=True)
+    refresh_symbol_rules(force=True)
     market_symbols = set()
     for symbol, market in exchange.markets.items():
+        market_id = str(market.get("id") or symbol.replace("/", "")).upper()
+        official_status = (symbol_rules.get(market_id) or {}).get("status")
+        official_status_ok = official_status in (None, "", "online", "normal", "1")
         if (
             market.get("spot") is True
             and market.get("active") is True
+            and official_status_ok
             and market.get("base") in ASSETS
             and market.get("quote") in ASSETS
         ):
@@ -241,6 +256,67 @@ def refresh_fees(force=False):
     last_fee_refresh = now
 
 
+def refresh_symbol_rules(force=False):
+    """Fetch Bitget's official Spot symbol rules, including minTradeUSDT.
+
+    Bitget documents minTradeAmount as obsolete and directs users to
+    minTradeUSDT for the current Spot minimum order value.
+    """
+    global symbol_rules, last_symbol_rules_refresh, symbol_rules_last_error
+    now = time.time()
+    interval = (
+        SYMBOL_RULES_RETRY_SECONDS
+        if not symbol_rules or symbol_rules_last_error
+        else SYMBOL_RULES_REFRESH_SECONDS
+    )
+    if not force and now - last_symbol_rules_refresh < interval:
+        return bool(symbol_rules)
+
+    try:
+        response = public_session.get(BITGET_SPOT_SYMBOLS_URL, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if str(payload.get("code")) != "00000":
+            raise ValueError(
+                f"Bitget symbol-rules API returned code={payload.get('code')}: "
+                f"{payload.get('msg', 'unknown error')}"
+            )
+        rows = payload.get("data") or []
+        parsed = {}
+        for row in rows:
+            symbol_id = str(row.get("symbol") or "").upper()
+            if not symbol_id:
+                continue
+            raw_min_usdt = row.get("minTradeUSDT")
+            try:
+                min_trade_usdt = float(raw_min_usdt) if raw_min_usdt not in (None, "") else None
+                if min_trade_usdt is not None and min_trade_usdt <= 0:
+                    min_trade_usdt = None
+            except (TypeError, ValueError):
+                min_trade_usdt = None
+            parsed[symbol_id] = {
+                "min_trade_usdt": min_trade_usdt,
+                "min_trade_amount_legacy": row.get("minTradeAmount"),
+                "quantity_precision": row.get("quantityPrecision"),
+                "price_precision": row.get("pricePrecision"),
+                "status": str(row.get("status") or "").lower(),
+                "base_coin": row.get("baseCoin"),
+                "quote_coin": row.get("quoteCoin"),
+            }
+        if not parsed:
+            raise ValueError("Bitget symbol-rules API returned no usable Spot symbols")
+        symbol_rules = parsed
+        last_symbol_rules_refresh = now
+        symbol_rules_last_error = None
+        log.info("Loaded official Bitget Spot symbol rules: %s symbols", len(symbol_rules))
+        return True
+    except Exception as exc:
+        symbol_rules_last_error = str(exc)
+        last_symbol_rules_refresh = now
+        log.warning("Bitget Spot symbol-rules refresh failed: %s", exc)
+        return bool(symbol_rules)
+
+
 def timestamp_age_ms(timestamp):
     if timestamp is None:
         return None
@@ -259,17 +335,61 @@ def get_book(symbol):
 
 
 def market_constraints(symbol):
-    """Read Bitget/CCXT amount and quote-cost limits without inventing missing limits."""
+    """Combine CCXT precision/quantity limits with Bitget's official Spot rules."""
     market = exchange.market(symbol)
     limits = market.get("limits") or {}
     amount_limits = limits.get("amount") or {}
-    cost_limits = limits.get("cost") or {}
+    market_id = str(market.get("id") or symbol.replace("/", "")).upper()
+    rules = symbol_rules.get(market_id, {})
+    exchange_status = rules.get("status") or None
+    status_allows_trading = exchange_status in (None, "", "online", "normal", "1")
+    active_spot = (
+        market.get("spot") is True
+        and market.get("active") is True
+        and status_allows_trading
+    )
+    min_amount = amount_limits.get("min")
+    min_trade_usdt = rules.get("min_trade_usdt")
     return {
         "market": market,
-        "min_amount": amount_limits.get("min"),
-        "min_cost": cost_limits.get("min"),
-        "active_spot": market.get("spot") is True and market.get("active") is True,
+        "min_amount": min_amount,
+        "min_trade_usdt": min_trade_usdt,
+        "legacy_min_trade_amount": rules.get("min_trade_amount_legacy"),
+        "quantity_precision": rules.get("quantity_precision"),
+        "exchange_symbol_status": exchange_status or "NOT_RETURNED",
+        "symbol_rules_available": bool(rules),
+        "active_spot": active_spot,
     }
+
+
+def quote_value_in_usdt(quote_asset, quote_amount, books):
+    """Value a quote-currency notional in USDT for Bitget's minTradeUSDT check."""
+    if quote_amount <= 0:
+        return 0.0
+    if quote_asset == "USDT":
+        return quote_amount
+
+    valuation_symbol = symbol_for_conversion(quote_asset, "USDT")
+    if not valuation_symbol or valuation_symbol not in books:
+        raise ValueError(f"No USDT valuation book for quote asset {quote_asset}")
+    book, age = books[valuation_symbol]
+    if age is None or age > MAX_DATA_AGE_SECONDS:
+        raise ValueError(f"Stale or timestamp-unavailable quote valuation book {valuation_symbol}")
+
+    valuation_market = exchange.market(valuation_symbol)
+    base, quote = valuation_market["base"], valuation_market["quote"]
+    bids = book.get("bids") or []
+    if not bids:
+        raise ValueError(f"No bids in quote valuation book {valuation_symbol}")
+    best_bid = float(bids[0][0])
+    if best_bid <= 0:
+        raise ValueError(f"Invalid best bid in quote valuation book {valuation_symbol}")
+
+    if base == quote_asset and quote == "USDT":
+        return quote_amount * best_bid
+    if base == "USDT" and quote == quote_asset:
+        return quote_amount / best_bid
+    raise ValueError(f"{valuation_symbol} cannot value {quote_asset} in USDT")
 
 
 def format_order_amount(symbol, amount):
@@ -286,33 +406,40 @@ def format_order_amount(symbol, amount):
     return formatted, formatted_text
 
 
-def check_minimums(symbol, order_amount, quote_notional):
+def check_minimums(symbol, order_amount, quote_notional, books):
     info = market_constraints(symbol)
     if not info["active_spot"]:
         raise ValueError(f"{symbol} is not an active Spot market")
 
     min_amount = info["min_amount"]
-    min_cost = info["min_cost"]
+    market = info["market"]
+    min_trade_usdt = info["min_trade_usdt"]
+    quote_value_usdt = quote_value_in_usdt(market["quote"], quote_notional, books)
+
     if min_amount is not None and order_amount + EPSILON < float(min_amount):
         raise ValueError(
             f"Below minimum quantity: {order_amount:.12g} < {float(min_amount):.12g}"
         )
-    if min_cost is not None and quote_notional + EPSILON < float(min_cost):
+    if min_trade_usdt is not None and quote_value_usdt + EPSILON < min_trade_usdt:
         raise ValueError(
-            f"Below minimum order value: {quote_notional:.12g} < {float(min_cost):.12g}"
+            f"Below Bitget minimum order value: {quote_value_usdt:.8g} USDT "
+            f"< {min_trade_usdt:.8g} USDT"
         )
 
-    quantity_status = "PASS" if min_amount is not None else "NOT_PROVIDED"
-    value_status = "PASS" if min_cost is not None else "NOT_PROVIDED"
+    # Bitget marks minTradeAmount as obsolete for Spot and directs users to
+    # minTradeUSDT. If CCXT provides an explicit amount minimum, it is checked;
+    # otherwise quantity precision plus the current USDT notional minimum apply.
+    quantity_status = "PASS" if min_amount is not None else "NOT_PUBLISHED"
+    value_status = "PASS" if min_trade_usdt is not None else "NOT_PROVIDED"
     return {
         "minimum_quantity_status": quantity_status,
         "minimum_quantity": min_amount,
         "minimum_order_value_status": value_status,
-        "minimum_order_value": min_cost,
+        "minimum_order_value_usdt": min_trade_usdt,
+        "actual_order_value_usdt": quote_value_usdt,
         "quantity_precision_status": "PASS",
-        "exchange_minimums_fully_confirmed": (
-            quantity_status == "PASS" and value_status == "PASS"
-        ),
+        "exchange_minimums_fully_confirmed": min_trade_usdt is not None,
+        "exchange_symbol_status": info["exchange_symbol_status"],
     }
 
 
@@ -354,7 +481,7 @@ def consume_asks_for_base(base_amount, asks):
     return quote_spent, filled_base
 
 
-def convert_with_book(amount_in, source, target, symbol, book, fee_rate):
+def convert_with_book(amount_in, source, target, symbol, book, fee_rate, books):
     """
     Simulate a precision-adjusted Spot market order using the live book.
     Fees are conservatively deducted from the received asset. Bitget account
@@ -425,7 +552,7 @@ def convert_with_book(amount_in, source, target, symbol, book, fee_rate):
             f"{MAX_DEPTH_SLIPPAGE_PCT:.4f}%"
         )
 
-    minimums = check_minimums(symbol, order_amount, quote_notional)
+    minimums = check_minimums(symbol, order_amount, quote_notional, books)
     net_received = gross_received * (1.0 - fee_rate)
 
     return {
@@ -519,9 +646,9 @@ def conservative_asset_value_usdt(asset, amount, books):
         return amount * float(bids[0][0]) * (1.0 - fee_rate)
 
     if base == "USDT" and quote == asset:
-        if not asks:
-            raise ValueError(f"No asks for leftover valuation market {symbol}")
-        return (amount / float(asks[0][0])) * (1.0 - fee_rate)
+        if not bids:
+            raise ValueError(f"No bids for leftover valuation market {symbol}")
+        return (amount / float(bids[0][0])) * (1.0 - fee_rate)
 
     raise ValueError(f"{symbol} cannot value {asset} in USDT")
 
@@ -546,7 +673,7 @@ def evaluate_route(route, books, start_amount, start_value_usdt, start_price_usd
         if age > MAX_DATA_AGE_SECONDS:
             raise ValueError(f"Stale order book for {symbol}: {age:.2f}s")
 
-        leg = convert_with_book(amount_to_next_leg, source, target, symbol, book, fees[symbol])
+        leg = convert_with_book(amount_to_next_leg, source, target, symbol, book, fees[symbol], books)
         leg["leg_number"] = leg_number
         leg["order_book_age_seconds"] = round(age, 3)
         leg["order_book_freshness_status"] = "PASS"
@@ -655,7 +782,9 @@ def build_report(snapshot):
             f"| book={result.get('order_book_status', 'FAIL')} "
             f"| age={result.get('order_book_age_seconds', 'N/A')}s "
             f"| fee={result.get('fee_status')} "
-            f"| taker={result.get('taker_fee', 'N/A')}"
+            f"| taker={result.get('taker_fee', 'N/A')} "
+            f"| minTradeUSDT={result.get('min_trade_usdt', 'N/A')} "
+            f"| exchangeStatus={result.get('exchange_symbol_status', 'N/A')}"
         )
         if result.get("error"):
             lines.append(f"  ERROR: {result['error']}")
@@ -682,6 +811,8 @@ def build_report(snapshot):
                 f"| minQty={leg['minimum_quantity_status']} "
                 f"| precision={leg['quantity_precision_status']} "
                 f"| minValue={leg['minimum_order_value_status']} "
+                f"| minOrderUSDT={leg.get('minimum_order_value_usdt', 'N/A')} "
+                f"| actualValueUSDT={leg.get('actual_order_value_usdt', 'N/A'):.6g} "
                 f"| bookAge={leg['order_book_age_seconds']:.2f}s "
                 f"| slip={leg['slippage_pct']:.4f}% "
                 f"| leg={leg['leg_validation']}"
@@ -712,13 +843,14 @@ def build_report(snapshot):
     lines.extend([
         "",
         "IMPORTANT EXECUTION NOTES:",
-        "• All three legs are simulations using fetched order books; MATU places no orders.",
-        "• Fees are conservatively deducted from each leg's received asset; account fee currency is not verified.",
-        "• Profit includes leftover balances valued at conservative top-of-book USDT prices.",
-        "• Leftover valuation is mark-to-market only; tiny balances may not be independently liquidatable.",
-        "• Actual fee currency can depend on Bitget account fee-token/discount settings.",
-        "• Minimum limits are checked when Bitget/CCXT provides them; NOT_PROVIDED is disclosed.",
-        "• A read-only scan cannot guarantee a future fill or preserve prices after the scan.",
+        "â¢ All three legs are simulations using fetched order books; MATU places no orders.",
+        "â¢ Fees are conservatively deducted from each leg's received asset; account fee currency is not verified.",
+        "â¢ Profit includes leftover balances valued at conservative top-of-book USDT prices.",
+        "â¢ Leftover valuation is mark-to-market only; tiny balances may not be independently liquidatable.",
+        "â¢ Actual fee currency can depend on Bitget account fee-token/discount settings.",
+        "â¢ Current Bitget Spot minTradeUSDT rules are fetched from the official public symbol endpoint; legacy minTradeAmount is obsolete.",
+        "â¢ If Bitget does not publish an amount minimum for a Spot pair, quantity precision is enforced and the USDT notional minimum is checked.",
+        "â¢ A read-only scan cannot guarantee a future fill or preserve prices after the scan.",
     ])
     return lines
 
@@ -729,6 +861,7 @@ def scan_once():
         cycle = state["cycle"]
 
     refresh_fees()
+    refresh_symbol_rules()
     route_symbols = required_symbols_for_routes()
     all_symbols = sorted(set(route_symbols) | set(valuation_symbols()))
     books = {}
@@ -745,7 +878,7 @@ def scan_once():
                 timestamp_status = "FRESH"
             valid_sides = bool(book.get("bids")) and bool(book.get("asks"))
             market = exchange.market(symbol)
-            active_spot = market.get("spot") is True and market.get("active") is True
+            active_spot = market_constraints(symbol)["active_spot"]
             market_results[symbol] = {
                 "market_status": "ACTIVE_SPOT" if active_spot else "INACTIVE_OR_NOT_SPOT",
                 "best_bid": book["bids"][0][0] if book.get("bids") else None,
@@ -759,6 +892,8 @@ def scan_once():
                 ),
                 "fee_status": fee_status.get(symbol, "NOT_REQUIRED_FOR_VALUATION"),
                 "taker_fee": fees.get(symbol),
+                "min_trade_usdt": market_constraints(symbol).get("min_trade_usdt"),
+                "exchange_symbol_status": market_constraints(symbol).get("exchange_symbol_status"),
             }
             books[symbol] = (book, age)
         except Exception as exc:
@@ -859,6 +994,9 @@ def scan_once():
             "routes": route_results,
             "best_opportunity": best,
             "last_error": None,
+            "symbol_rules_loaded": bool(symbol_rules),
+            "symbol_rules_count": len(symbol_rules),
+            "symbol_rules_last_error": symbol_rules_last_error,
         })
 
     report_lines = build_report(snapshot)
@@ -944,6 +1082,9 @@ def status():
             ),
             "last_error": state["last_error"],
             "telegram_last_delivery": state.get("telegram_last_delivery"),
+            "symbol_rules_loaded": bool(symbol_rules),
+            "symbol_rules_count": len(symbol_rules),
+            "symbol_rules_last_error": symbol_rules_last_error,
         })
 
 
@@ -962,6 +1103,9 @@ def markets():
             "best_opportunity": state["best_opportunity"],
             "last_error": state["last_error"],
             "telegram_last_delivery": state.get("telegram_last_delivery"),
+            "symbol_rules_loaded": bool(symbol_rules),
+            "symbol_rules_count": len(symbol_rules),
+            "symbol_rules_last_error": symbol_rules_last_error,
         })
 
 
