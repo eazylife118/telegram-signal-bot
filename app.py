@@ -76,6 +76,83 @@ last_alert_at = 0.0
 last_alert_fingerprint = None
 telegram_session = requests.Session()
 
+# Market graph built from Bitget's loaded active Spot markets.
+# Pair lookup is direction-independent: a Spot market BASE/QUOTE can be
+# used to sell BASE for QUOTE or buy BASE using QUOTE.
+PAIR_TO_SYMBOL = {}
+
+
+def load_markets():
+    """Load Bitget Spot markets and construct only real three-pair triangles."""
+    global market_symbols, ROUTES, PAIR_TO_SYMBOL
+
+    loaded = exchange.load_markets(reload=True)
+    pair_map = {}
+    eligible = set()
+
+    for symbol, market in loaded.items():
+        if not market or market.get("active") is False:
+            continue
+        if market.get("spot") is not True:
+            continue
+        base, quote = market.get("base"), market.get("quote")
+        if not base or not quote or base == quote:
+            continue
+        if base not in ASSETS or quote not in ASSETS:
+            continue
+        pair_map[(base, quote)] = symbol
+        eligible.add(symbol)
+
+    PAIR_TO_SYMBOL = pair_map
+    market_symbols = eligible
+
+    routes = set()
+    for a, b, c in combinations(sorted(ASSETS), 3):
+        pairs = ((a, b), (a, c), (b, c))
+        if all(pair in pair_map or (pair[1], pair[0]) in pair_map for pair in pairs):
+            for route in permutations((a, b, c)):
+                routes.add(tuple(route) + (route[0],))
+
+    ROUTES = sorted(routes)
+    if not ROUTES:
+        raise RuntimeError(
+            "No complete triangular routes found in the selected Spot asset universe; "
+            f"eligible markets={sorted(eligible)}"
+        )
+
+    log.info(
+        "Spot markets loaded | eligible=%d | triangles=%d | directed_routes=%d | markets=%s",
+        len(market_symbols), len(ROUTES) // 6, len(ROUTES), sorted(market_symbols),
+    )
+    with state_lock:
+        state["markets"] = {s: {"status": "LOADED"} for s in sorted(market_symbols)}
+        state["triangles_discovered"] = len(ROUTES) // 6
+        state["directed_routes_discovered"] = len(ROUTES)
+
+
+def symbol_for_conversion(source, target):
+    """Return the real listed Spot symbol supporting either conversion direction."""
+    return PAIR_TO_SYMBOL.get((source, target)) or PAIR_TO_SYMBOL.get((target, source))
+
+
+def required_route_symbols():
+    """Unique Spot symbols required by every leg of every discovered route."""
+    symbols = set()
+    for route in ROUTES:
+        for source, target in zip(route, route[1:]):
+            symbol = symbol_for_conversion(source, target)
+            if symbol:
+                symbols.add(symbol)
+    return sorted(symbols)
+
+
+def valuation_symbols():
+    """Direct asset/USDT markets used only to value starting capital."""
+    return sorted({
+        symbol for asset in ASSETS if asset != "USDT"
+        for symbol in [symbol_for_conversion(asset, "USDT")] if symbol
+    })
+
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
