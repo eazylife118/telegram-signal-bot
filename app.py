@@ -3,6 +3,10 @@ import time
 import math
 import logging
 import threading
+import base64
+import hashlib
+import hmac
+from urllib.parse import urlencode
 from datetime import datetime, timezone
 from itertools import combinations, permutations
 
@@ -29,6 +33,10 @@ FEE_REFRESH_SECONDS = max(300, int(os.getenv("FEE_REFRESH_SECONDS", "3600")))
 FEE_RETRY_SECONDS = max(60, int(os.getenv("FEE_RETRY_SECONDS", "300")))
 ALERT_COOLDOWN_SECONDS = max(60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800")))
 PORT = int(os.getenv("PORT", "10000"))
+BITGET_API_BASE = "https://api.bitget.com"
+BITGET_FEE_RATE_PATH = "/api/v3/account/fee-rate"
+# User confirmed BGB fee deduction is disabled. MATU models normal spot fees only.
+BGB_FEE_DEDUCTION_ENABLED = False
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -50,6 +58,7 @@ state = {
     "assets": sorted(ASSETS),
     "markets": {},
     "routes": [],
+    "fee_status": {},
     "triangles_discovered": 0,
     "directed_routes_discovered": 0,
     "best_opportunity": None,
@@ -99,10 +108,15 @@ def send_telegram(message):
         return False
 
 
-def create_exchange():
+def bitget_credentials():
     key = os.getenv("BITGET_API_KEY", "").strip()
     secret = os.getenv("BITGET_SECRET", "").strip()
     passphrase = (os.getenv("BITGET_PASSPHRASE") or os.getenv("BITGET_PASSWORD") or "").strip()
+    return key, secret, passphrase
+
+
+def create_exchange():
+    key, secret, passphrase = bitget_credentials()
     config = {
         "enableRateLimit": True,
         "timeout": 20000,
@@ -110,74 +124,70 @@ def create_exchange():
     }
     if key and secret and passphrase:
         config.update({"apiKey": key, "secret": secret, "password": passphrase})
-        log.info("Bitget API credentials found; account fee lookup will be attempted.")
+        log.info("Bitget read-only credentials found; account-specific Spot fee lookup enabled.")
     else:
-        log.warning("Bitget API credentials missing/incomplete. Fees will remain UNVERIFIED; no route can pass.")
+        log.warning("Bitget API credentials missing/incomplete. Account fees remain UNVERIFIED; routes will be rejected.")
     return ccxt.bitget(config)
 
 
-def symbol_for_conversion(source, target):
-    """Symbol for converting source asset into target asset."""
-    buy_symbol = f"{target}/{source}"
-    sell_symbol = f"{source}/{target}"
-    if buy_symbol in market_symbols:
-        return buy_symbol
-    if sell_symbol in market_symbols:
-        return sell_symbol
-    return None
+def bitget_account_taker_fee(symbol):
+    """Fetch the account-specific Bitget UTA Spot taker fee using a signed READ request."""
+    key, secret, passphrase = bitget_credentials()
+    if not (key and secret and passphrase):
+        raise ValueError("Missing BITGET_API_KEY, BITGET_SECRET or BITGET_PASSPHRASE")
+    if BGB_FEE_DEDUCTION_ENABLED:
+        raise ValueError("BGB fee deduction must remain disabled for this normal-fee model")
 
+    market = exchange.market(symbol)
+    market_id = market.get("id")
+    if not market_id:
+        raise ValueError(f"Bitget market ID unavailable for {symbol}")
 
-def discover_routes():
-    """Find each fully connected 3-asset triangle and all six directions."""
-    found = {}
-    for trio in combinations(sorted(ASSETS), 3):
-        a, b, c = trio
-        if not (symbol_for_conversion(a, b) and symbol_for_conversion(b, c) and symbol_for_conversion(c, a)):
-            continue
-        for order in permutations(trio, 3):
-            route = [order[0], order[1], order[2], order[0]]
-            found[tuple(route)] = route
-    return [found[k] for k in sorted(found)]
+    query = urlencode([("category", "SPOT"), ("symbol", market_id)])
+    request_path = f"{BITGET_FEE_RATE_PATH}?{query}"
+    timestamp = str(int(time.time() * 1000))
+    prehash = timestamp + "GET" + request_path
+    digest = hmac.new(secret.encode("utf-8"), prehash.encode("utf-8"), hashlib.sha256).digest()
+    signature = base64.b64encode(digest).decode("utf-8")
+    headers = {
+        "ACCESS-KEY": key,
+        "ACCESS-SIGN": signature,
+        "ACCESS-PASSPHRASE": passphrase,
+        "ACCESS-TIMESTAMP": timestamp,
+        "Content-Type": "application/json",
+        "locale": "en-US",
+    }
+    response = requests.get(
+        BITGET_API_BASE + request_path,
+        headers=headers,
+        timeout=12,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or str(payload.get("code")) != "00000":
+        raise ValueError(f"Bitget account fee endpoint rejected request: {payload}")
 
-
-def load_markets():
-    global market_symbols, ROUTES
-    exchange.load_markets(reload=True)
-    market_symbols = set()
-    for symbol, market in exchange.markets.items():
-        if market.get("spot") is True and market.get("active") is not False:
-            if market.get("base") in ASSETS and market.get("quote") in ASSETS:
-                market_symbols.add(symbol)
-    ROUTES = discover_routes()
-    log.info("Eligible spot markets in four-asset universe: %d", len(market_symbols))
-    log.info("Complete triangles: %d | Directed routes: %d", len(ROUTES) // 6, len(ROUTES))
-    for route in ROUTES:
-        log.info("Route: %s", " -> ".join(route))
-    if not ROUTES:
-        log.warning("No complete triangles found. Check Bitget active Spot cross-pairs.")
-
-
-def required_route_symbols():
-    result = set()
-    for route in ROUTES:
-        for source, target in zip(route, route[1:]):
-            symbol = symbol_for_conversion(source, target)
-            if symbol:
-                result.add(symbol)
-    return sorted(result)
-
-
-def valuation_symbols():
-    result = set()
-    for asset in ASSETS - {"USDT"}:
-        symbol = symbol_for_conversion(asset, "USDT")
-        if symbol:
-            result.add(symbol)
-    return sorted(result)
+    data = payload.get("data")
+    if isinstance(data, list):
+        candidates = data
+    elif isinstance(data, dict):
+        candidates = [data]
+    else:
+        candidates = []
+    fee_row = next(
+        (row for row in candidates if str(row.get("symbol", market_id)).upper() == str(market_id).upper()),
+        candidates[0] if len(candidates) == 1 else None,
+    )
+    if not isinstance(fee_row, dict) or fee_row.get("takerFeeRate") is None:
+        raise ValueError(f"Bitget did not return takerFeeRate for {market_id}: {payload}")
+    rate = float(fee_row["takerFeeRate"])
+    if not math.isfinite(rate) or rate < 0 or rate >= 0.1:
+        raise ValueError(f"Invalid account taker fee returned for {symbol}: {rate}")
+    return rate
 
 
 def refresh_fees(force=False):
-    """Only accept exchange-returned taker fees. Never substitute an estimate."""
+    """Use only account-specific Bitget Spot taker fees; never substitute a default estimate."""
     global last_fee_refresh
     now = time.time()
     required = required_route_symbols()
@@ -185,22 +195,17 @@ def refresh_fees(force=False):
     interval = FEE_REFRESH_SECONDS if all_verified else FEE_RETRY_SECONDS
     if not force and now - last_fee_refresh < interval:
         return
+
     for symbol in required:
         try:
-            result = exchange.fetch_trading_fee(symbol)
-            raw = result.get("taker") if isinstance(result, dict) else None
-            if raw is None:
-                raise ValueError("Exchange did not return a taker fee")
-            rate = float(raw)
-            if not math.isfinite(rate) or rate < 0 or rate >= 0.1:
-                raise ValueError(f"Invalid taker fee returned: {raw}")
+            rate = bitget_account_taker_fee(symbol)
             fees[symbol] = rate
             fee_status[symbol] = "VERIFIED"
-            log.info("Fee verified | %s | taker %.6f%%", symbol, rate * 100)
+            log.info("ACCOUNT FEE VERIFIED | %s | normal Spot taker %.6f%% | BGB deduction disabled", symbol, rate * 100)
         except Exception as exc:
             fees.pop(symbol, None)
             fee_status[symbol] = "UNVERIFIED"
-            log.warning("Fee UNVERIFIED | %s | %s", symbol, exc)
+            log.warning("ACCOUNT FEE UNVERIFIED | %s | %s", symbol, exc)
     last_fee_refresh = now
 
 
@@ -253,18 +258,24 @@ def floor_amount(symbol, amount):
 
 
 def check_market_limits(symbol, amount, cost):
+    """Enforce every minimum/maximum Bitget actually supplies in CCXT metadata.
+
+    Some markets legitimately omit an optional limit. An omitted field is not
+    treated as zero and does not invalidate unrelated supplied limits.
+    """
     market = exchange.market(symbol)
     limits = market.get("limits") or {}
     amount_limits = limits.get("amount") or {}
     cost_limits = limits.get("cost") or {}
+
+    if not math.isfinite(amount) or not math.isfinite(cost) or amount <= 0 or cost <= 0:
+        raise ValueError(f"Invalid order amount/cost for {symbol}")
+
     min_amount = amount_limits.get("min")
     max_amount = amount_limits.get("max")
     min_cost = cost_limits.get("min")
     max_cost = cost_limits.get("max")
-    # Fail closed: without both minimums from exchange market metadata,
-    # MATU cannot claim that this leg satisfies Bitget's order constraints.
-    if min_amount is None or min_cost is None:
-        raise ValueError(f"Exchange minimum amount/cost metadata incomplete for {symbol}")
+
     if min_amount is not None and amount < float(min_amount):
         raise ValueError(f"Amount {amount:g} below minimum {min_amount}")
     if max_amount is not None and amount > float(max_amount):
@@ -430,7 +441,8 @@ def make_alert(best, cycle):
         f"Starting amount: {best['start_amount']:.12g} {best['starting_asset']}",
         f"Final amount: {best['final_amount']:.12g} {best['starting_asset']}",
         f"Net profit: {best['net_profit_asset']:.12g} {best['starting_asset']}",
-        f"Net return after three taker fees: {best['net_profit_pct']:.5f}%",
+        f"Net return after three normal taker fees: {best['net_profit_pct']:.5f}%",
+        "Fee model: account-specific Bitget Spot taker fees; BGB deduction disabled.",
         f"Approx. profit valuation: {best['net_profit_usdt_estimate']:.8f} USDT (midpoint estimate)",
         "",
     ]
@@ -541,6 +553,7 @@ def scan_once():
                 "triangles_discovered": len(ROUTES) // 6,
                 "directed_routes_discovered": len(ROUTES),
                 "best_opportunity": best,
+                "fee_status": {symbol: fee_status.get(symbol, "UNVERIFIED") for symbol in required_route_symbols()},
                 "last_error": None,
             })
         log.info(
@@ -569,6 +582,21 @@ def scanner_loop():
                 exchange = create_exchange()
                 load_markets()
                 refresh_fees(force=True)
+                verified_fee_count = sum(1 for s in required_route_symbols() if fee_status.get(s) == "VERIFIED")
+                startup_message = (
+                    "MATU BITGET SPOT TRIANGULAR SCANNER STARTED\n"
+                    f"Assets: {', '.join(sorted(ASSETS))}\n"
+                    f"Spot markets: {len(market_symbols)}\n"
+                    f"Triangles: {len(ROUTES) // 6} | Directed routes: {len(ROUTES)}\n"
+                    f"Account taker fees verified: {verified_fee_count}/{len(required_route_symbols())}\n"
+                    "Fee model: normal Spot fees; BGB deduction disabled.\n"
+                    f"Scan interval: {SCAN_INTERVAL}s | Capital: {START_CAPITAL_USDT:g} USDT equivalent\n"
+                    "READ-ONLY: no orders or fund movement."
+                )
+                if send_telegram(startup_message):
+                    log.info("Telegram startup test delivered successfully.")
+                else:
+                    log.warning("Telegram startup test was not delivered; check BOT_TOKEN, TELEGRAM_CHAT_ID/CHAT_ID and bot access.")
             scan_once()
         except Exception as exc:
             log.exception("Scanner initialization/loop error: %s", exc)
@@ -602,14 +630,14 @@ def status():
     with state_lock:
         return jsonify({k: state[k] for k in ["app", "mode", "running", "cycle", "last_scan_utc", "assets",
                                                "triangles_discovered", "directed_routes_discovered",
-                                               "best_opportunity", "last_error", "last_alert_utc"]})
+                                               "best_opportunity", "fee_status", "last_error", "last_alert_utc"]})
 
 
 @app.route("/markets")
 def markets():
     with state_lock:
         return jsonify({k: state[k] for k in ["app", "mode", "cycle", "last_scan_utc", "assets", "markets",
-                                               "routes", "best_opportunity", "last_error"]})
+                                               "routes", "best_opportunity", "fee_status", "last_error"]})
 
 
 def start_background_scanner():
