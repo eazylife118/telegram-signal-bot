@@ -21,17 +21,17 @@ from flask import Flask, jsonify
 # - Scans all eligible active Bitget Spot markets (all quote assets)
 # - Scans continuously every 5 seconds, even with open positions
 # - Separate position manager checks positions independently
-# - Maximum 2 simultaneous paper positions, $5 target each
-# - $20 virtual account with balance, free funds, unrealized P/L,
+# - Maximum 2 simultaneous paper positions, 10 USDT target each
+# - 20 USDT virtual account with balance, free funds, unrealized P/L,
 #   realized P/L, equity and percentage return
-# - 1m/2m momentum entry confirmation and order-book pressure check
-# - Avoids chasing sharp short-term price spikes
-# - 2-minute minimum hold for all NORMAL exits
-# - Momentum exit requires 3 consecutive confirmed weak scan cycles
-# - Immediate exit only for catastrophic loss; ordinary stop-loss is armed
-#   after 60 seconds and requires repeated confirmation
-# - Dynamic estimated hold of 10-20 minutes; hard maximum 30 minutes
-# - TP, SL and trailing protection calculated net of fees
+# - Strong 1m entry momentum (3% to 10%) with 2m, 20s, pullback,
+#   spread, order-book and depth confirmation
+# - 3-minute minimum for NORMAL exits; stop-loss/emergency exits override
+# - Fixed 0.30 USDT NET stop-loss per position, checked every manager cycle
+# - At +3% NET, arm a profit floor and tight reversal protection; let winners run
+# - Normal momentum exit requires 3 consecutive confirmed weak scan cycles
+# - Dynamic estimated hold is display-only; hard maximum 30 minutes
+# - TP/SL/protection calculations use net estimated P/L after fees
 # - Strict full-depth liquidation simulation; partial fills are never treated
 #   as if the entire position had been closed
 # - Full trade timestamps, holding duration, max favorable/adverse move
@@ -47,8 +47,10 @@ SCAN_INTERVAL_SECONDS = max(5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5")))
 POSITION_CHECK_SECONDS = max(2, int(os.getenv("POSITION_CHECK_SECONDS", "3")))
 
 PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "20"))
-POSITION_BUDGET_USDT = float(os.getenv("POSITION_BUDGET_USDT", "5"))
-MAX_OPEN_POSITIONS = max(1, int(os.getenv("MAX_OPEN_POSITIONS", "2")))
+# MATU-prefixed names deliberately avoid inheriting obsolete 5-USDT settings
+# from older Render environment variables.
+POSITION_BUDGET_USDT = float(os.getenv("MATU_POSITION_BUDGET_USDT", "10"))
+MAX_OPEN_POSITIONS = max(1, int(os.getenv("MATU_MAX_OPEN_POSITIONS", "2")))
 
 MAX_CANDIDATES_PER_CYCLE = max(5, int(os.getenv("MAX_CANDIDATES_PER_CYCLE", "40")))
 ORDER_BOOK_LIMIT = max(10, int(os.getenv("ORDER_BOOK_LIMIT", "20")))
@@ -57,27 +59,26 @@ MIN_24H_QUOTE_VOLUME_USDT = float(os.getenv("MIN_24H_QUOTE_VOLUME_USDT", "0"))
 MAX_DATA_AGE_SECONDS = float(os.getenv("MAX_DATA_AGE_SECONDS", "20"))
 MAX_DEPTH_SLIPPAGE_PCT = float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.50"))
 
-# Entry filters use only 1m and 2m momentum. Both must be positive;
-# the 1m move must retain a minimum share of the 2m move (confirmation),
-# and sharp extensions are rejected rather than chased.
+# Entry filters: user wants genuine strong one-minute momentum, not slow
+# 1m/2m-only signals. Above 5% is allowed up to a 10% one-minute safety cap.
 MIN_MOMENTUM_SCORE = float(os.getenv("MIN_MOMENTUM_SCORE", "62"))
-MAX_1M_RISE_PCT = float(os.getenv("MAX_1M_RISE_PCT", "2.00"))
-MAX_2M_RISE_PCT = float(os.getenv("MAX_2M_RISE_PCT", "3.50"))
+MIN_1M_MOMENTUM_PCT = float(os.getenv("MATU_MIN_1M_MOMENTUM_PCT", "3.00"))
+MAX_1M_RISE_PCT = float(os.getenv("MATU_MAX_1M_RISE_PCT", "10.00"))
+MAX_2M_RISE_PCT = float(os.getenv("MATU_MAX_2M_RISE_PCT", "12.00"))
+MIN_20S_MOMENTUM_PCT = float(os.getenv("MATU_MIN_20S_MOMENTUM_PCT", "0.10"))
+MAX_PULLBACK_FROM_1M_HIGH_PCT = float(os.getenv("MATU_MAX_PULLBACK_FROM_1M_HIGH_PCT", "0.35"))
 MIN_ORDERBOOK_IMBALANCE = float(os.getenv("MIN_ORDERBOOK_IMBALANCE", "1.05"))
-MIN_1M_VS_2M_RATIO = float(os.getenv("MIN_1M_VS_2M_RATIO", "0.20"))
 
-# Risk/exit settings. P/L values are NET estimates after both-side fees.
-TAKE_PROFIT_NET_PCT = float(os.getenv("TAKE_PROFIT_NET_PCT", "0.80"))
-STOP_LOSS_NET_PCT = float(os.getenv("STOP_LOSS_NET_PCT", "1.00"))
-# Catastrophic loss guard remains active immediately, even in the first minute.
-# The ordinary stop-loss is armed after 60 seconds and requires repeated checks.
-CATASTROPHIC_LOSS_NET_PCT = float(os.getenv("CATASTROPHIC_LOSS_NET_PCT", "3.00"))
-STOP_LOSS_ARM_SECONDS = max(0, int(os.getenv("STOP_LOSS_ARM_SECONDS", "60")))
-STOP_LOSS_CONFIRMATION_CHECKS = max(1, int(os.getenv("STOP_LOSS_CONFIRMATION_CHECKS", "2")))
-TRAIL_ACTIVATION_NET_PCT = float(os.getenv("TRAIL_ACTIVATION_NET_PCT", "0.55"))
-TRAIL_GIVEBACK_PCT = float(os.getenv("TRAIL_GIVEBACK_PCT", "0.40"))
+# Risk/exit settings. P/L values are NET estimates after both-side trading fees.
+TAKE_PROFIT_NET_PCT = float(os.getenv("MATU_TAKE_PROFIT_NET_PCT", "3.00"))
+STOP_LOSS_NET_USDT = float(os.getenv("MATU_STOP_LOSS_NET_USDT", "0.30"))
+# Once +3% net is reached, keep the trade open while it rises. After the
+# 3-minute normal hold, exit on a 0.20 percentage-point pullback from peak
+# or if net P/L falls back to the +3% floor. Stop-loss is never delayed.
+PROFIT_REVERSAL_GIVEBACK_PCT = float(os.getenv("MATU_PROFIT_REVERSAL_GIVEBACK_PCT", "0.20"))
+CATASTROPHIC_LOSS_NET_PCT = float(os.getenv("CATASTROPHIC_LOSS_NET_PCT", "5.00"))
 
-MIN_NORMAL_HOLD_SECONDS = max(120, int(os.getenv("MIN_NORMAL_HOLD_SECONDS", "120")))
+MIN_NORMAL_HOLD_SECONDS = max(180, int(os.getenv("MATU_MIN_NORMAL_HOLD_SECONDS", "180")))
 MOMENTUM_CONFIRMATION_CYCLES = max(2, int(os.getenv("MOMENTUM_CONFIRMATION_CYCLES", "3")))
 MOMENTUM_SCORE_DROP = float(os.getenv("MOMENTUM_SCORE_DROP", "12"))
 MOMENTUM_WEAK_1M_PCT = float(os.getenv("MOMENTUM_WEAK_1M_PCT", "-0.10"))
@@ -237,6 +238,14 @@ def restore_state():
             paper_realized_pnl = safe_float(payload.get("realized_pnl_usdt"), 0.0) or 0.0
             for item in payload.get("positions", {}).values():
                 if item.get("symbol") in markets:
+                    item.setdefault("stop_loss_limit_usdt", STOP_LOSS_NET_USDT)
+                    item.setdefault("last_net_pnl_usdt", 0.0)
+                    item.setdefault("profit_protection_armed", False)
+                    item.setdefault("momentum_weak_cycles", 0)
+                    item.setdefault("severe_reversal_cycles", 0)
+                    item.setdefault("stop_loss_confirm_cycles", 0)
+                    if safe_float(item.get("highest_net_pct"), -999.0) >= TAKE_PROFIT_NET_PCT:
+                        item["profit_protection_armed"] = True
                     positions[item["symbol"]] = item
             for item in payload.get("closed_trades", [])[:HISTORY_LIMIT]:
                 closed_trades.append(item)
@@ -279,23 +288,39 @@ def get_fee_rate(ex, symbol):
     return rate, source
 
 
-def get_quote_usdt_rate(ex, quote, tickers):
-    """Conservative direct-market mark only; no guessed cross conversions."""
+def get_quote_usdt_rate(ex, quote, tickers, purpose="mark"):
+    """Direct conversion only; use executable sides for entry cost vs exit value."""
     if quote == "USDT":
         return 1.0, "USDT"
     direct = f"{quote}/USDT"
     inverse = f"USDT/{quote}"
     if direct in markets:
         ticker = tickers.get(direct) or {}
-        value = safe_float(ticker.get("ask")) or safe_float(ticker.get("last")) or safe_float(ticker.get("bid"))
+        if purpose == "entry":
+            value = safe_float(ticker.get("ask"))
+        elif purpose == "exit":
+            value = safe_float(ticker.get("bid"))
+        else:
+            value = safe_float(ticker.get("last"))
+            if not valid_num(value):
+                bid, ask = safe_float(ticker.get("bid")), safe_float(ticker.get("ask"))
+                value = (bid + ask) / 2.0 if valid_num(bid) and valid_num(ask) else None
         if valid_num(value):
             return value, direct
     if inverse in markets:
         ticker = tickers.get(inverse) or {}
-        value = safe_float(ticker.get("bid")) or safe_float(ticker.get("last")) or safe_float(ticker.get("ask"))
+        if purpose == "entry":
+            value = safe_float(ticker.get("bid"))
+        elif purpose == "exit":
+            value = safe_float(ticker.get("ask"))
+        else:
+            value = safe_float(ticker.get("last"))
+            if not valid_num(value):
+                bid, ask = safe_float(ticker.get("bid")), safe_float(ticker.get("ask"))
+                value = (bid + ask) / 2.0 if valid_num(bid) and valid_num(ask) else None
         if valid_num(value):
             return 1.0 / value, inverse
-    return None, "no direct USDT valuation market"
+    return None, "no direct USDT valuation market/side"
 
 
 def price_at(history, seconds):
@@ -327,7 +352,14 @@ def calculate_momentum(symbol, ticker, quote_rate):
     hist = symbol_history[symbol]
     r1 = pct_change(last, price_at(hist, 60))
     r2 = pct_change(last, price_at(hist, 120))
-    if r1 is None or r2 is None:
+    r20 = pct_change(last, price_at(hist, 20))
+    if r1 is None or r2 is None or r20 is None:
+        return None
+    cutoff_1m = now_ts() - 60.0
+    recent_prices = [price for ts, price in hist if ts >= cutoff_1m]
+    recent_high = max([last] + recent_prices)
+    pullback_from_1m_high = pct_change(last, recent_high)
+    if pullback_from_1m_high is None:
         return None
     spread = spread_pct(bid, ask)
     if spread is None:
@@ -342,6 +374,9 @@ def calculate_momentum(symbol, ticker, quote_rate):
         "symbol": symbol, "last": last, "bid": bid, "ask": ask,
         "spread_pct": spread, "quote_volume_usdt": volume_usdt,
         "return_1m_pct": r1, "return_2m_pct": r2,
+        "return_20s_pct": r20,
+        "pullback_from_1m_high_pct": pullback_from_1m_high,
+        "recent_1m_high": recent_high,
         "acceleration": acceleration, "score": score, "quote_rate": quote_rate,
     }
 
@@ -354,12 +389,18 @@ def entry_eligible(metrics):
     if MIN_24H_QUOTE_VOLUME_USDT > 0 and metrics["quote_volume_usdt"] < MIN_24H_QUOTE_VOLUME_USDT:
         return False, "24h volume below configured floor"
     r1, r2 = metrics["return_1m_pct"], metrics["return_2m_pct"]
-    if r1 <= 0 or r2 <= 0:
-        return False, "1m and 2m momentum must both be positive"
+    r20 = metrics.get("return_20s_pct", -999.0)
+    pullback = metrics.get("pullback_from_1m_high_pct", -999.0)
+    if r1 < MIN_1M_MOMENTUM_PCT:
+        return False, "1m momentum below strong-entry threshold"
     if r1 > MAX_1M_RISE_PCT or r2 > MAX_2M_RISE_PCT:
-        return False, "short-term move already too extended"
-    if r1 < r2 * MIN_1M_VS_2M_RATIO:
-        return False, "1m momentum is not confirming the 2m trend"
+        return False, "one-minute/two-minute move exceeds safety extension cap"
+    if r2 <= 0:
+        return False, "2m trend is not positive confirmation"
+    if r20 < MIN_20S_MOMENTUM_PCT:
+        return False, "last 20s momentum is not continuing upward"
+    if pullback < -MAX_PULLBACK_FROM_1M_HIGH_PCT:
+        return False, "price has pulled back too far from its 1m high"
     if metrics["score"] < MIN_MOMENTUM_SCORE:
         return False, "momentum score below threshold"
     return True, "eligible"
@@ -457,7 +498,7 @@ def simulate_entry(ex, candidate, tickers):
     if fee_rate is None:
         return None, "verified fee unavailable"
 
-    quote_rate, conversion_source = get_quote_usdt_rate(ex, market["quote"], tickers)
+    quote_rate, conversion_source = get_quote_usdt_rate(ex, market["quote"], tickers, purpose="entry")
     if not valid_num(quote_rate):
         return None, "quote asset has no direct USDT valuation"
     quote_budget = POSITION_BUDGET_USDT / quote_rate
@@ -517,12 +558,17 @@ def simulate_entry(ex, candidate, tickers):
             candidate["score"], candidate["return_1m_pct"],
             candidate["return_2m_pct"]),
         "highest_net_pct": -999.0, "lowest_net_pct": 999.0,
-        "last_net_pct": 0.0, "last_liquidation_usdt": 0.0,
+        "last_net_pct": 0.0, "last_net_pnl_usdt": 0.0,
+        "last_liquidation_usdt": 0.0,
+        "stop_loss_limit_usdt": STOP_LOSS_NET_USDT,
+        "profit_protection_armed": False,
         "last_momentum_score": candidate["score"],
         "latest_momentum": {
             "score": candidate["score"],
             "return_1m_pct": candidate["return_1m_pct"],
             "return_2m_pct": candidate["return_2m_pct"],
+            "return_20s_pct": candidate.get("return_20s_pct"),
+            "pullback_from_1m_high_pct": candidate.get("pullback_from_1m_high_pct"),
         },
         "momentum_weak_cycles": 0, "status": "OPEN_PAPER",
         "book_imbalance_at_entry": imbalance,
@@ -545,7 +591,7 @@ def mark_position(ex, position, tickers):
     bids = (book or {}).get("bids") or []
     best_bid = safe_float(bids[0][0]) if bids else None
     exit_slippage_pct = pct_change(avg_bid, best_bid) if valid_num(best_bid) else None
-    quote_rate, conversion_source = get_quote_usdt_rate(ex, position["quote"], tickers or {})
+    quote_rate, conversion_source = get_quote_usdt_rate(ex, position["quote"], tickers or {}, purpose="exit")
     if not valid_num(quote_rate):
         return None, "quote conversion unavailable"
 
@@ -659,6 +705,8 @@ def update_position_momentum(symbol, metrics):
             "score": metrics["score"],
             "return_1m_pct": metrics["return_1m_pct"],
             "return_2m_pct": metrics["return_2m_pct"],
+            "return_20s_pct": metrics.get("return_20s_pct"),
+            "pullback_from_1m_high_pct": metrics.get("pullback_from_1m_high_pct"),
         }
         weak = (
             metrics["score"] <= position["best_score_at_entry"] - MOMENTUM_SCORE_DROP
@@ -683,11 +731,21 @@ def position_manager_loop():
             with state_lock:
                 snapshot = [(symbol, dict(position)) for symbol, position in positions.items()]
             if snapshot:
-                try:
-                    tickers = manager_exchange.fetch_tickers()
-                except Exception as exc:
-                    log.warning("Position ticker refresh failed: %s", exc)
-                    tickers = {}
+                # Only fetch quote-conversion tickers actually needed by open
+                # non-USDT positions; do not download every market again here.
+                tickers = {}
+                for _, open_position in snapshot:
+                    quote = open_position.get("quote")
+                    if not quote or quote == "USDT":
+                        continue
+                    conversion_symbol = f"{quote}/USDT"
+                    if conversion_symbol not in markets:
+                        conversion_symbol = f"USDT/{quote}"
+                    if conversion_symbol in markets and conversion_symbol not in tickers:
+                        try:
+                            tickers[conversion_symbol] = manager_exchange.fetch_ticker(conversion_symbol)
+                        except Exception as exc:
+                            log.warning("Position quote conversion refresh failed for %s: %s", conversion_symbol, exc)
                 total_unrealized = 0.0
                 for symbol, position in snapshot:
                     mark, error = mark_position(manager_exchange, position, tickers)
@@ -710,51 +768,34 @@ def position_manager_loop():
                         highest = current["highest_net_pct"]
                         weak_cycles = current.get("momentum_weak_cycles", 0)
                         severe_cycles = current.get("severe_reversal_cycles", 0)
-                        latest = current.get("latest_momentum") or {}
-                        if age_seconds >= STOP_LOSS_ARM_SECONDS and mark["pnl_pct"] <= -STOP_LOSS_NET_PCT:
-                            current["stop_loss_confirm_cycles"] = current.get("stop_loss_confirm_cycles", 0) + 1
-                        else:
-                            current["stop_loss_confirm_cycles"] = 0
-                        stop_loss_cycles = current.get("stop_loss_confirm_cycles", 0)
+                        if mark["pnl_pct"] >= TAKE_PROFIT_NET_PCT:
+                            current["profit_protection_armed"] = True
+                        profit_armed = bool(current.get("profit_protection_armed"))
                     total_unrealized += mark["pnl_usdt"]
 
                     reason = None
-                    # Only a genuinely catastrophic net loss can force an immediate
-                    # exit inside the first minute. This guard is never disabled.
-                    if mark["pnl_pct"] <= -CATASTROPHIC_LOSS_NET_PCT:
+                    # Absolute NET stop-loss: no 3-minute delay and no confirmation delay.
+                    stop_limit = safe_float(position.get("stop_loss_limit_usdt"), STOP_LOSS_NET_USDT)
+                    if mark["pnl_usdt"] <= -abs(stop_limit):
+                        reason = "net stop-loss reached (-%.2f USDT)" % abs(stop_limit)
+                    # Catastrophic protection remains immediate for exceptional gaps.
+                    elif mark["pnl_pct"] <= -CATASTROPHIC_LOSS_NET_PCT:
                         reason = "catastrophic net loss protection"
-                    # A normal stop-loss is armed after 60 seconds and needs repeated
-                    # readings, preventing one 3-10 second fluctuation from deciding.
-                    elif (
-                        age_seconds >= STOP_LOSS_ARM_SECONDS
-                        and stop_loss_cycles >= STOP_LOSS_CONFIRMATION_CHECKS
-                    ):
-                        reason = "confirmed net stop-loss reached"
-                    # Severe reversal also needs a sustained 1m/2m reversal and an
-                    # adverse P/L reading; it is not triggered by one stale reading.
-                    elif (
-                        age_seconds >= STOP_LOSS_ARM_SECONDS
-                        and severe_cycles >= 2
-                        and mark["pnl_pct"] <= -1.50
-                    ):
-                        reason = "confirmed severe momentum reversal"
-                    # All ordinary profit exits respect the full 2-minute minimum.
-                    elif age_seconds >= MIN_NORMAL_HOLD_SECONDS and mark["pnl_pct"] >= TAKE_PROFIT_NET_PCT:
-                        reason = "net take-profit reached"
-                    elif (
-                        age_seconds >= MIN_NORMAL_HOLD_SECONDS
-                        and highest >= TRAIL_ACTIVATION_NET_PCT
-                        and highest - mark["pnl_pct"] >= TRAIL_GIVEBACK_PCT
-                    ):
-                        reason = "trailing protection"
-                    # Ordinary momentum exits need minimum hold AND 3 consecutive
-                    # scanner cycles confirming weakness; no stale score is used.
-                    elif (
-                        age_seconds >= MIN_NORMAL_HOLD_SECONDS
-                        and weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES
-                    ):
-                        reason = "confirmed momentum deterioration"
-                    elif age_minutes >= MAX_HOLDING_MINUTES:
+                    # A confirmed severe 1m/2m reversal can also force an emergency exit.
+                    elif severe_cycles >= 2 and mark["pnl_pct"] <= -1.50:
+                        reason = "emergency confirmed severe momentum reversal"
+                    # All normal exits respect the full 3-minute minimum.
+                    elif age_seconds >= MIN_NORMAL_HOLD_SECONDS:
+                        if profit_armed:
+                            pullback_from_peak = highest - mark["pnl_pct"]
+                            if (
+                                mark["pnl_pct"] <= TAKE_PROFIT_NET_PCT
+                                or pullback_from_peak >= PROFIT_REVERSAL_GIVEBACK_PCT
+                            ):
+                                reason = "profit protection: first confirmed reversal after +%.2f%%" % TAKE_PROFIT_NET_PCT
+                        elif weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES:
+                            reason = "confirmed momentum deterioration"
+                    if reason is None and age_minutes >= MAX_HOLDING_MINUTES:
                         reason = "maximum holding time reached"
 
                     if reason:
@@ -854,12 +895,16 @@ def scanner_loop():
                     f"Allocation: {position['entry_cost_usdt']:.5f} USDT\n"
                     f"Entry average: {position['entry_avg_price']:.10g}\n"
                     f"Momentum score: {candidate['score']:.1f}/100\n"
-                    f"1m/2m: {candidate['return_1m_pct']:+.3f}% / "
-                    f"{candidate['return_2m_pct']:+.3f}%\n"
+                    f"1m/2m/20s: {candidate['return_1m_pct']:+.3f}% / "
+                    f"{candidate['return_2m_pct']:+.3f}% / "
+                    f"{candidate.get('return_20s_pct', 0.0):+.3f}%\n"
+                    f"Pullback from 1m high: {candidate.get('pullback_from_1m_high_pct', 0.0):+.3f}%\n"
                     f"Order-book bid/ask support: {position['book_imbalance_at_entry']:.2f}\n"
                     f"Estimated holding window: {position['estimated_holding_minutes']} min "
                     f"(display estimate; max {MAX_HOLDING_MINUTES} min)\n"
                     f"Minimum normal hold: {MIN_NORMAL_HOLD_SECONDS/60:.1f} min\n"
+                    f"Net stop-loss: {STOP_LOSS_NET_USDT:.2f} USDT\n"
+                    f"Profit protection arms: +{TAKE_PROFIT_NET_PCT:.2f}% net; exits on reversal\n"
                     f"Entry fee: {position['entry_fee_rate']*100:.4f}% ({position['fee_source']})\n"
                     f"Paper balance: {account['current_balance_usdt']:.5f} USDT\n"
                     f"Available: {account['available_usdt']:.5f} USDT\n"
@@ -902,17 +947,18 @@ def initialize():
         SCAN_INTERVAL_SECONDS, MAX_OPEN_POSITIONS, POSITION_BUDGET_USDT, PAPER_CAPITAL_USDT
     )
     log.info(
-        "ENTRY: score>=%.1f | 1m/2m positive | order-book ratio>=%.2f | "
-        "max 1m rise=%.2f%% | max 2m rise=%.2f%%",
-        MIN_MOMENTUM_SCORE, MIN_ORDERBOOK_IMBALANCE, MAX_1M_RISE_PCT, MAX_2M_RISE_PCT
+        "ENTRY: score>=%.1f | 1m>=%.2f%% | 2m positive | 20s>=%.2f%% | "
+        "1m-high pullback<=%.2f%% | order-book ratio>=%.2f | max 1m=%.2f%%",
+        MIN_MOMENTUM_SCORE, MIN_1M_MOMENTUM_PCT, MIN_20S_MOMENTUM_PCT,
+        MAX_PULLBACK_FROM_1M_HIGH_PCT, MIN_ORDERBOOK_IMBALANCE, MAX_1M_RISE_PCT
     )
     log.info(
-        "EXIT: normal min hold=%ss | ordinary SL armed=%ss with %s confirmations | "
-        "catastrophic guard=-%.2f%% immediate | momentum confirmations=%s | "
-        "hard max=%sm | TP=%.2f%% | SL=%.2f%% | trail activation=%.2f%%",
-        MIN_NORMAL_HOLD_SECONDS, STOP_LOSS_ARM_SECONDS, STOP_LOSS_CONFIRMATION_CHECKS,
-        CATASTROPHIC_LOSS_NET_PCT, MOMENTUM_CONFIRMATION_CYCLES, MAX_HOLDING_MINUTES,
-        TAKE_PROFIT_NET_PCT, STOP_LOSS_NET_PCT, TRAIL_ACTIVATION_NET_PCT
+        "EXIT: normal min hold=%ss | fixed NET SL=%.2f USDT immediate | "
+        "profit protection=+%.2f%% net, reversal giveback=%.2f points | "
+        "catastrophic guard=-%.2f%% | momentum confirmations=%s | hard max=%sm",
+        MIN_NORMAL_HOLD_SECONDS, STOP_LOSS_NET_USDT, TAKE_PROFIT_NET_PCT,
+        PROFIT_REVERSAL_GIVEBACK_PCT, CATASTROPHIC_LOSS_NET_PCT,
+        MOMENTUM_CONFIRMATION_CYCLES, MAX_HOLDING_MINUTES
     )
     log.info("No order placement, transfer or withdrawal methods are called.")
 
@@ -932,6 +978,9 @@ def start_workers():
             f"Scan interval: {SCAN_INTERVAL_SECONDS}s\n"
             f"Maximum positions: {MAX_OPEN_POSITIONS}\n"
             f"Target allocation: ${POSITION_BUDGET_USDT:.2f} each\n"
+            f"Net stop-loss: ${STOP_LOSS_NET_USDT:.2f} each\n"
+            f"Profit protection: +{TAKE_PROFIT_NET_PCT:.2f}% net, exit on reversal\n"
+            f"Minimum normal hold: {MIN_NORMAL_HOLD_SECONDS/60:.1f} minutes\n"
             "No real orders will be placed.",
             key="startup"
         )
@@ -980,6 +1029,11 @@ def status():
             "position_check_seconds": POSITION_CHECK_SECONDS,
             "max_open_positions": MAX_OPEN_POSITIONS,
             "position_budget_usdt": POSITION_BUDGET_USDT,
+            "stop_loss_net_usdt": STOP_LOSS_NET_USDT,
+            "profit_protection_activation_net_pct": TAKE_PROFIT_NET_PCT,
+            "profit_reversal_giveback_pct_points": PROFIT_REVERSAL_GIVEBACK_PCT,
+            "minimum_normal_hold_seconds": MIN_NORMAL_HOLD_SECONDS,
+            "minimum_1m_momentum_pct": MIN_1M_MOMENTUM_PCT,
             "account": account,
             "open_positions": open_list,
             "qualified_candidates": len(latest_ranked),
