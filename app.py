@@ -1,6 +1,7 @@
 import os
 import time
 import math
+import json
 import logging
 import threading
 from collections import defaultdict, deque
@@ -12,15 +13,28 @@ from flask import Flask, jsonify
 
 # ============================================================
 # MATU - BITGET SPOT MOMENTUM SCANNER
-# PAPER MODE ONLY: NEVER places orders or transfers funds.
+# PAPER MODE ONLY. This program NEVER places orders, transfers,
+# or withdraws funds. It uses public market data and optional
+# read-only fee lookup only.
 #
-# - Scans all active eligible Bitget Spot pairs (all quote assets)
-# - Ranks momentum candidates; opens up to 2 paper positions
-# - Target allocation: $5 USDT-equivalent per position
-# - Keeps scanning while positions are open
-# - A separate worker manages open positions continuously
-# - Simulates order-book fills, fees, spread and slippage
-# - Requires a known Bitget taker fee; never invents a fee
+# FEATURES
+# - Scans all eligible active Bitget Spot markets (all quote assets)
+# - Scans continuously every 5 seconds, even with open positions
+# - Separate position manager checks positions independently
+# - Maximum 2 simultaneous paper positions, $5 target each
+# - $20 virtual account with balance, free funds, unrealized P/L,
+#   realized P/L, equity and percentage return
+# - Stronger momentum confirmation and order-book pressure check
+# - Avoids chasing sharp short-term price spikes
+# - 2-minute minimum hold for NORMAL momentum exits
+# - Momentum exit requires 3 consecutive confirmed weak scan cycles
+# - Emergency stop-loss / severe reversal can exit before minimum hold
+# - Dynamic estimated hold of 10-20 minutes; hard maximum 30 minutes
+# - TP, SL and trailing protection calculated net of fees
+# - Full trade timestamps, holding duration, max favorable/adverse move
+# - JSON state persistence; use a Render persistent disk for deploy survival
+# - Flask: /, /ping, /status, /account, /positions, /markets,
+#   /rankings, /history
 # ============================================================
 
 APP_NAME = "MATU"
@@ -28,24 +42,46 @@ PAPER_MODE = True
 
 SCAN_INTERVAL_SECONDS = max(5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5")))
 POSITION_CHECK_SECONDS = max(2, int(os.getenv("POSITION_CHECK_SECONDS", "3")))
+
 PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "20"))
 POSITION_BUDGET_USDT = float(os.getenv("POSITION_BUDGET_USDT", "5"))
 MAX_OPEN_POSITIONS = max(1, int(os.getenv("MAX_OPEN_POSITIONS", "2")))
+
 MAX_CANDIDATES_PER_CYCLE = max(5, int(os.getenv("MAX_CANDIDATES_PER_CYCLE", "40")))
-ORDER_BOOK_LIMIT = max(5, int(os.getenv("ORDER_BOOK_LIMIT", "20")))
-MAX_SPREAD_PCT = float(os.getenv("MAX_SPREAD_PCT", "0.35"))
+ORDER_BOOK_LIMIT = max(10, int(os.getenv("ORDER_BOOK_LIMIT", "20")))
+MAX_SPREAD_PCT = float(os.getenv("MAX_SPREAD_PCT", "0.30"))
 MIN_24H_QUOTE_VOLUME_USDT = float(os.getenv("MIN_24H_QUOTE_VOLUME_USDT", "0"))
-MIN_MOMENTUM_SCORE = float(os.getenv("MIN_MOMENTUM_SCORE", "55"))
-MAX_5M_RISE_PCT = float(os.getenv("MAX_5M_RISE_PCT", "4.0"))
 MAX_DATA_AGE_SECONDS = float(os.getenv("MAX_DATA_AGE_SECONDS", "20"))
-MAX_DEPTH_SLIPPAGE_PCT = float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.60"))
+MAX_DEPTH_SLIPPAGE_PCT = float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.50"))
+
+# Entry filters. A candidate must show positive 1m/3m/5m movement,
+# sufficient score, no excessive 1m/5m spike, and real bid-side support.
+MIN_MOMENTUM_SCORE = float(os.getenv("MIN_MOMENTUM_SCORE", "62"))
+MAX_1M_RISE_PCT = float(os.getenv("MAX_1M_RISE_PCT", "2.00"))
+MAX_5M_RISE_PCT = float(os.getenv("MAX_5M_RISE_PCT", "3.50"))
+MIN_ORDERBOOK_IMBALANCE = float(os.getenv("MIN_ORDERBOOK_IMBALANCE", "1.05"))
+MIN_3M_VS_5M_RATIO = float(os.getenv("MIN_3M_VS_5M_RATIO", "0.35"))
+
+# Risk/exit settings. P/L values are NET estimates after both-side fees.
 TAKE_PROFIT_NET_PCT = float(os.getenv("TAKE_PROFIT_NET_PCT", "0.80"))
 STOP_LOSS_NET_PCT = float(os.getenv("STOP_LOSS_NET_PCT", "1.00"))
 TRAIL_ACTIVATION_NET_PCT = float(os.getenv("TRAIL_ACTIVATION_NET_PCT", "0.55"))
 TRAIL_GIVEBACK_PCT = float(os.getenv("TRAIL_GIVEBACK_PCT", "0.40"))
+
+MIN_NORMAL_HOLD_SECONDS = max(0, int(os.getenv("MIN_NORMAL_HOLD_SECONDS", "120")))
+MOMENTUM_CONFIRMATION_CYCLES = max(2, int(os.getenv("MOMENTUM_CONFIRMATION_CYCLES", "3")))
+MOMENTUM_SCORE_DROP = float(os.getenv("MOMENTUM_SCORE_DROP", "12"))
+MOMENTUM_WEAK_1M_PCT = float(os.getenv("MOMENTUM_WEAK_1M_PCT", "-0.10"))
+MOMENTUM_WEAK_3M_PCT = float(os.getenv("MOMENTUM_WEAK_3M_PCT", "-0.05"))
+SEVERE_REVERSAL_1M_PCT = float(os.getenv("SEVERE_REVERSAL_1M_PCT", "-1.20"))
+SEVERE_REVERSAL_3M_PCT = float(os.getenv("SEVERE_REVERSAL_3M_PCT", "-0.80"))
+MAX_HOLDING_MINUTES = max(10, int(os.getenv("MAX_HOLDING_MINUTES", "30")))
+
 ENTRY_COOLDOWN_SECONDS = int(os.getenv("ENTRY_COOLDOWN_SECONDS", "180"))
 FEE_CACHE_SECONDS = int(os.getenv("FEE_CACHE_SECONDS", "3600"))
-TELEGRAM_COOLDOWN_SECONDS = int(os.getenv("TELEGRAM_COOLDOWN_SECONDS", "30"))
+TELEGRAM_COOLDOWN_SECONDS = int(os.getenv("TELEGRAM_COOLDOWN_SECONDS", "5"))
+HISTORY_LIMIT = max(100, int(os.getenv("HISTORY_LIMIT", "500")))
+PAPER_STATE_FILE = os.getenv("MATU_STATE_FILE", "matu_paper_state.json").strip()
 
 BITGET_API_KEY = os.getenv("BITGET_API_KEY", "").strip()
 BITGET_SECRET = os.getenv("BITGET_SECRET", "").strip()
@@ -58,27 +94,27 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 log = logging.getLogger("MATU")
-
 app = Flask(__name__)
 
 state_lock = threading.RLock()
 worker_lock = threading.Lock()
+
 markets = {}
 symbol_history = defaultdict(lambda: deque(maxlen=240))
 fee_cache = {}
 last_entry_time = {}
 positions = {}
-closed_trades = deque(maxlen=300)
+closed_trades = deque(maxlen=HISTORY_LIMIT)
 latest_ranked = []
 last_scan_time = None
 last_scan_error = None
 scan_count = 0
 telegram_last_sent = {}
 paper_realized_pnl = 0.0
-paper_capital_used = 0.0
 workers_started = False
 scanner_exchange = None
 manager_exchange = None
+last_account_report_time = 0.0
 
 
 def now_ts():
@@ -89,20 +125,33 @@ def utc_text(ts=None):
     return datetime.fromtimestamp(ts or now_ts(), timezone.utc).isoformat()
 
 
+def safe_float(value, default=None):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def valid_num(value):
+    return value is not None and math.isfinite(value) and value > 0
+
+
 def make_exchange():
     config = {
         "enableRateLimit": True,
-        "timeout": 15000,
+        "timeout": 20000,
         "options": {"defaultType": "spot"},
     }
+    # Optional credentials are used only for read-only account fee lookup.
+    # No create_order / cancel_order / transfer / withdrawal calls exist.
     if BITGET_API_KEY and BITGET_SECRET and BITGET_PASSPHRASE:
         config.update({
             "apiKey": BITGET_API_KEY,
             "secret": BITGET_SECRET,
             "password": BITGET_PASSPHRASE,
         })
-    ex = ccxt.bitget(config)
-    return ex
+    return ccxt.bitget(config)
 
 
 def telegram(message, key="general"):
@@ -122,18 +171,6 @@ def telegram(message, key="general"):
         log.warning("Telegram send failed: %s", exc)
 
 
-def safe_float(value, default=None):
-    try:
-        result = float(value)
-        return result if math.isfinite(result) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def valid_num(value):
-    return value is not None and math.isfinite(value) and value > 0
-
-
 def load_spot_markets(ex):
     ex.load_markets(reload=True)
     selected = {}
@@ -144,9 +181,7 @@ def load_spot_markets(ex):
             continue
         if market.get("contract") or market.get("swap") or market.get("future"):
             continue
-        if not market.get("base") or not market.get("quote"):
-            continue
-        if market.get("id") is None:
+        if not market.get("base") or not market.get("quote") or market.get("id") is None:
             continue
         selected[symbol] = market
     if not selected:
@@ -154,8 +189,59 @@ def load_spot_markets(ex):
     return selected
 
 
+def persist_state():
+    """Atomic local persistence. On Render, mount a persistent disk for deploy survival."""
+    path = PAPER_STATE_FILE
+    if not path:
+        return
+    try:
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        with state_lock:
+            payload = {
+                "version": 1,
+                "starting_capital_usdt": PAPER_CAPITAL_USDT,
+                "realized_pnl_usdt": paper_realized_pnl,
+                "positions": positions,
+                "closed_trades": list(closed_trades),
+                "last_entry_time": last_entry_time,
+                "saved_at": utc_text(),
+            }
+        temp_path = path + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, separators=(",", ":"), allow_nan=False)
+        os.replace(temp_path, path)
+    except Exception as exc:
+        log.warning("Paper state save failed (%s): %s", path, exc)
+
+
+def restore_state():
+    global paper_realized_pnl
+    if not PAPER_STATE_FILE or not os.path.isfile(PAPER_STATE_FILE):
+        return
+    try:
+        with open(PAPER_STATE_FILE, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if abs(float(payload.get("starting_capital_usdt", PAPER_CAPITAL_USDT)) - PAPER_CAPITAL_USDT) > 1e-8:
+            log.warning("Saved paper account starting capital differs from configured capital; retaining saved P/L.")
+        with state_lock:
+            paper_realized_pnl = safe_float(payload.get("realized_pnl_usdt"), 0.0) or 0.0
+            for item in payload.get("positions", {}).values():
+                if item.get("symbol") in markets:
+                    positions[item["symbol"]] = item
+            for item in payload.get("closed_trades", [])[:HISTORY_LIMIT]:
+                closed_trades.append(item)
+            last_entry_time.update(payload.get("last_entry_time", {}))
+        log.info(
+            "Restored paper state: realized P/L=%+.5f USDT | open positions=%s | closed trades=%s",
+            paper_realized_pnl, len(positions), len(closed_trades)
+        )
+    except Exception as exc:
+        log.exception("Could not restore paper state: %s", exc)
+
+
 def get_fee_rate(ex, symbol):
-    """Return a verified account fee or published market taker fee; otherwise None."""
+    """Use account fee when available, otherwise published market taker fee; never invent."""
     current = now_ts()
     cached = fee_cache.get(symbol)
     if cached and current - cached["time"] < FEE_CACHE_SECONDS:
@@ -173,8 +259,7 @@ def get_fee_rate(ex, symbol):
             log.debug("Account fee lookup failed for %s: %s", symbol, exc)
 
     if rate is None:
-        market = markets.get(symbol, {})
-        rate = safe_float(market.get("taker"))
+        rate = safe_float(markets.get(symbol, {}).get("taker"))
         if rate is not None and 0 <= rate < 0.05:
             source = "Bitget published market taker fee"
 
@@ -186,38 +271,25 @@ def get_fee_rate(ex, symbol):
 
 
 def get_quote_usdt_rate(ex, quote, tickers):
-    """USDT value of one quote asset. Direct spot market only; no guessed conversions."""
+    """Conservative direct-market mark only; no guessed cross conversions."""
     if quote == "USDT":
         return 1.0, "USDT"
     direct = f"{quote}/USDT"
     inverse = f"USDT/{quote}"
-
     if direct in markets:
-        t = tickers.get(direct) or {}
-        bid = safe_float(t.get("bid"))
-        ask = safe_float(t.get("ask"))
-        last = safe_float(t.get("last"))
-        # Conservative buy conversion: use ask to value the quote asset.
-        value = ask or last or bid
+        ticker = tickers.get(direct) or {}
+        value = safe_float(ticker.get("ask")) or safe_float(ticker.get("last")) or safe_float(ticker.get("bid"))
         if valid_num(value):
             return value, direct
-
     if inverse in markets:
-        t = tickers.get(inverse) or {}
-        bid = safe_float(t.get("bid"))
-        ask = safe_float(t.get("ask"))
-        last = safe_float(t.get("last"))
-        # One USDT buys quote at bid quote/USDT; invert for USDT value of quote.
-        value = bid or last or ask
+        ticker = tickers.get(inverse) or {}
+        value = safe_float(ticker.get("bid")) or safe_float(ticker.get("last")) or safe_float(ticker.get("ask"))
         if valid_num(value):
             return 1.0 / value, inverse
-
     return None, "no direct USDT valuation market"
 
 
 def price_at(history, seconds):
-    if not history:
-        return None
     cutoff = now_ts() - seconds
     eligible = [item for item in history if item[0] <= cutoff]
     return eligible[-1][1] if eligible else None
@@ -232,81 +304,84 @@ def pct_change(current, previous):
 def spread_pct(bid, ask):
     if not valid_num(bid) or not valid_num(ask) or ask < bid:
         return None
-    mid = (bid + ask) / 2.0
+    mid = (ask + bid) / 2.0
     return ((ask - bid) / mid) * 100.0 if mid else None
 
 
-def score_candidate(symbol, ticker, quote_rate):
+def calculate_momentum(symbol, ticker, quote_rate):
+    """Metrics are calculated for open positions even when a symbol is not entry-eligible."""
     last = safe_float(ticker.get("last"))
     bid = safe_float(ticker.get("bid"))
     ask = safe_float(ticker.get("ask"))
     if not all(valid_num(v) for v in (last, bid, ask)) or ask < bid:
         return None
-
-    spread = spread_pct(bid, ask)
-    if spread is None or spread > MAX_SPREAD_PCT:
-        return None
-
-    quote_volume = safe_float(ticker.get("quoteVolume"), 0.0) or 0.0
-    volume_usdt = quote_volume * quote_rate
-    if MIN_24H_QUOTE_VOLUME_USDT > 0 and volume_usdt < MIN_24H_QUOTE_VOLUME_USDT:
-        return None
-
     hist = symbol_history[symbol]
     r1 = pct_change(last, price_at(hist, 60))
     r3 = pct_change(last, price_at(hist, 180))
     r5 = pct_change(last, price_at(hist, 300))
     if r1 is None or r3 is None or r5 is None:
         return None
-    if r5 <= 0 or r5 > MAX_5M_RISE_PCT:
+    spread = spread_pct(bid, ask)
+    if spread is None:
         return None
-
+    quote_volume = safe_float(ticker.get("quoteVolume"), 0.0) or 0.0
+    volume_usdt = quote_volume * quote_rate
     acceleration = r1 - (r3 / 3.0)
-    # Reward consistent positive momentum and acceleration, penalize chasing/spread.
     raw = (r1 * 8.0) + (r3 * 3.0) + (r5 * 1.5) + (acceleration * 5.0)
-    liquidity_bonus = min(10.0, math.log10(max(volume_usdt, 1.0)) - 4.0)
-    spread_penalty = spread * 18.0
-    score = raw + liquidity_bonus - spread_penalty
-    score = max(0.0, min(100.0, score + 45.0))
-
+    liquidity_bonus = max(0.0, min(10.0, math.log10(max(volume_usdt, 1.0)) - 4.0))
+    score = max(0.0, min(100.0, raw + liquidity_bonus - spread * 18.0 + 45.0))
     return {
-        "symbol": symbol,
-        "last": last,
-        "bid": bid,
-        "ask": ask,
-        "spread_pct": spread,
-        "quote_volume_usdt": volume_usdt,
-        "return_1m_pct": r1,
-        "return_3m_pct": r3,
-        "return_5m_pct": r5,
-        "acceleration": acceleration,
-        "score": score,
-        "quote_rate": quote_rate,
+        "symbol": symbol, "last": last, "bid": bid, "ask": ask,
+        "spread_pct": spread, "quote_volume_usdt": volume_usdt,
+        "return_1m_pct": r1, "return_3m_pct": r3, "return_5m_pct": r5,
+        "acceleration": acceleration, "score": score, "quote_rate": quote_rate,
     }
 
 
+def entry_eligible(metrics):
+    if not metrics:
+        return False, "insufficient 1m/3m/5m history"
+    if metrics["spread_pct"] > MAX_SPREAD_PCT:
+        return False, "spread too wide"
+    if MIN_24H_QUOTE_VOLUME_USDT > 0 and metrics["quote_volume_usdt"] < MIN_24H_QUOTE_VOLUME_USDT:
+        return False, "24h volume below configured floor"
+    r1, r3, r5 = metrics["return_1m_pct"], metrics["return_3m_pct"], metrics["return_5m_pct"]
+    if min(r1, r3, r5) <= 0:
+        return False, "all three momentum windows must be positive"
+    if r1 > MAX_1M_RISE_PCT or r5 > MAX_5M_RISE_PCT:
+        return False, "short-term move already too extended"
+    if r3 < r5 * MIN_3M_VS_5M_RATIO:
+        return False, "3m trend not confirming 5m trend"
+    if metrics["score"] < MIN_MOMENTUM_SCORE:
+        return False, "momentum score below threshold"
+    return True, "eligible"
+
+
 def estimate_holding_minutes(score, r1, r3, r5):
-    """Heuristic estimate only; refreshed as new data arrives."""
-    strength = max(0.0, min(1.0, (score - MIN_MOMENTUM_SCORE) / 35.0))
-    consistency = 1.0 if r1 > 0 and r3 > 0 and r5 > 0 else 0.0
-    estimate = 5.0 + (strength * 20.0) + (consistency * 5.0)
-    return int(max(5, min(30, estimate)))
+    """Display-only estimate, not a promise or automatic early-exit timer."""
+    strength = max(0.0, min(1.0, (score - MIN_MOMENTUM_SCORE) / 25.0))
+    consistency = 1.0 if min(r1, r3, r5) > 0 else 0.0
+    estimate = 10.0 + strength * 8.0 + consistency * 2.0
+    return int(max(10, min(20, round(estimate))))
+
+
+def book_imbalance(orderbook):
+    bids = (orderbook or {}).get("bids") or []
+    asks = (orderbook or {}).get("asks") or []
+    bid_value = sum((safe_float(p, 0.0) or 0.0) * (safe_float(a, 0.0) or 0.0) for p, a in bids[:10])
+    ask_value = sum((safe_float(p, 0.0) or 0.0) * (safe_float(a, 0.0) or 0.0) for p, a in asks[:10])
+    if ask_value <= 0:
+        return None
+    return bid_value / ask_value
 
 
 def consume_asks(orderbook, quote_budget):
-    remaining = quote_budget
-    base_received = 0.0
-    quote_spent = 0.0
-    levels = (orderbook or {}).get("asks") or []
-    if not levels:
-        return None
-    for price, amount in levels:
-        price = safe_float(price)
-        amount = safe_float(amount)
+    remaining, base_received, quote_spent = quote_budget, 0.0, 0.0
+    for price, amount in ((orderbook or {}).get("asks") or []):
+        price, amount = safe_float(price), safe_float(amount)
         if not valid_num(price) or not valid_num(amount):
             continue
-        available_quote = price * amount
-        spend = min(remaining, available_quote)
+        spend = min(remaining, price * amount)
         if spend <= 0:
             continue
         base_received += spend / price
@@ -314,24 +389,15 @@ def consume_asks(orderbook, quote_budget):
         remaining -= spend
         if remaining <= max(1e-12, quote_budget * 1e-9):
             break
-    if remaining > max(1e-8, quote_budget * 0.002):
+    if remaining > max(1e-8, quote_budget * 0.002) or base_received <= 0:
         return None
-    if base_received <= 0:
-        return None
-    avg = quote_spent / base_received
-    return base_received, quote_spent, avg
+    return base_received, quote_spent, quote_spent / base_received
 
 
 def consume_bids(orderbook, base_amount):
-    remaining = base_amount
-    quote_received = 0.0
-    base_sold = 0.0
-    levels = (orderbook or {}).get("bids") or []
-    if not levels:
-        return None
-    for price, amount in levels:
-        price = safe_float(price)
-        amount = safe_float(amount)
+    remaining, quote_received, base_sold = base_amount, 0.0, 0.0
+    for price, amount in ((orderbook or {}).get("bids") or []):
+        price, amount = safe_float(price), safe_float(amount)
         if not valid_num(price) or not valid_num(amount):
             continue
         take = min(remaining, amount)
@@ -342,21 +408,37 @@ def consume_bids(orderbook, base_amount):
         remaining -= take
         if remaining <= max(1e-12, base_amount * 1e-9):
             break
-    if remaining > max(1e-8, base_amount * 0.002):
-        return None
-    if base_sold <= 0:
+    if remaining > max(1e-8, base_amount * 0.002) or base_sold <= 0:
         return None
     return quote_received, base_sold, quote_received / base_sold
 
 
-def check_order_minimum(market, amount, cost):
+def market_minimum_cost(market, quote_rate):
+    limits = market.get("limits") or {}
+    cost_min = safe_float(((limits.get("cost") or {}).get("min")))
+    info = market.get("info") or {}
+    # Bitget's minTradeUSDT is denominated in USDT. Convert it into
+    # the market's quote units before comparing with quote-cost fill size.
+    min_usdt = safe_float(info.get("minTradeUSDT"))
+    if min_usdt is not None and min_usdt > 0 and valid_num(quote_rate):
+        min_quote = min_usdt / quote_rate
+        cost_min = max(cost_min or 0.0, min_quote)
+    # These metadata values are treated as quote-currency notional floors.
+    for key in ("minOrderValue", "minNotional"):
+        value = safe_float(info.get(key))
+        if value is not None and value > 0:
+            cost_min = max(cost_min or 0.0, value)
+    return cost_min
+
+
+def check_order_minimum(market, amount, cost, quote_rate):
     limits = market.get("limits") or {}
     amount_min = safe_float(((limits.get("amount") or {}).get("min")))
-    cost_min = safe_float(((limits.get("cost") or {}).get("min")))
+    cost_min = market_minimum_cost(market, quote_rate)
     if amount_min is not None and amount < amount_min:
         return False, f"amount {amount:g} below minimum {amount_min:g}"
     if cost_min is not None and cost < cost_min:
-        return False, f"cost {cost:g} below minimum {cost_min:g}"
+        return False, f"quote cost {cost:g} below minimum {cost_min:g}"
     return True, "ok"
 
 
@@ -365,27 +447,29 @@ def simulate_entry(ex, candidate, tickers):
     market = markets[symbol]
     fee_rate, fee_source = get_fee_rate(ex, symbol)
     if fee_rate is None:
-        return None, "fee unavailable"
+        return None, "verified fee unavailable"
 
-    quote = market["quote"]
-    quote_rate, conversion_source = get_quote_usdt_rate(ex, quote, tickers)
+    quote_rate, conversion_source = get_quote_usdt_rate(ex, market["quote"], tickers)
     if not valid_num(quote_rate):
         return None, "quote asset has no direct USDT valuation"
-
     quote_budget = POSITION_BUDGET_USDT / quote_rate
+
     try:
         book = ex.fetch_order_book(symbol, limit=ORDER_BOOK_LIMIT)
     except Exception as exc:
         return None, f"order book error: {exc}"
 
+    imbalance = book_imbalance(book)
+    if imbalance is None or imbalance < MIN_ORDERBOOK_IMBALANCE:
+        return None, f"insufficient bid-side order-book support ({imbalance})"
+
     fill = consume_asks(book, quote_budget)
     if not fill:
         return None, "insufficient ask depth for target allocation"
-
     gross_base, quote_spent, avg_price = fill
     net_base = gross_base * (1.0 - fee_rate)
     if not valid_num(net_base):
-        return None, "fee leaves no base quantity"
+        return None, "entry fee leaves no base quantity"
 
     try:
         precise_amount = float(ex.amount_to_precision(symbol, net_base))
@@ -394,47 +478,48 @@ def simulate_entry(ex, candidate, tickers):
     if not valid_num(precise_amount):
         return None, "amount precision rounded to zero"
 
-    ok, reason = check_order_minimum(market, precise_amount, quote_spent)
+    ok, reason = check_order_minimum(market, precise_amount, quote_spent, quote_rate)
     if not ok:
         return None, f"exchange minimum: {reason}"
 
-    best_ask = safe_float((book.get("asks") or [[None]])[0][0])
-    best_bid = safe_float((book.get("bids") or [[None]])[0][0])
+    asks = book.get("asks") or []
+    bids = book.get("bids") or []
+    best_ask = safe_float(asks[0][0]) if asks else None
+    best_bid = safe_float(bids[0][0]) if bids else None
     if not valid_num(best_ask) or not valid_num(best_bid):
         return None, "incomplete order book"
-    entry_slippage = pct_change(avg_price, best_ask)
-    if entry_slippage is None or entry_slippage > MAX_DEPTH_SLIPPAGE_PCT:
+    slippage = pct_change(avg_price, best_ask)
+    if slippage is None or slippage > MAX_DEPTH_SLIPPAGE_PCT:
         return None, "entry depth slippage too high"
 
     entry_cost_usdt = quote_spent * quote_rate
     if entry_cost_usdt > POSITION_BUDGET_USDT * 1.02:
         return None, "entry exceeds configured allocation"
 
+    opened = now_ts()
     return {
-        "symbol": symbol,
-        "base": market["base"],
-        "quote": quote,
-        "qty": precise_amount,
-        "entry_avg_price": avg_price,
-        "entry_quote_spent": quote_spent,
-        "entry_cost_usdt": entry_cost_usdt,
-        "entry_fee_rate": fee_rate,
-        "fee_source": fee_source,
-        "quote_conversion_source": conversion_source,
-        "opened_at": now_ts(),
-        "opened_at_utc": utc_text(),
+        "symbol": symbol, "base": market["base"], "quote": market["quote"],
+        "qty": precise_amount, "entry_avg_price": avg_price,
+        "entry_quote_spent": quote_spent, "entry_cost_usdt": entry_cost_usdt,
+        "entry_fee_rate": fee_rate, "exit_fee_rate": fee_rate,
+        "fee_source": fee_source, "quote_conversion_source": conversion_source,
+        "opened_at": opened, "opened_at_utc": utc_text(opened),
         "best_score_at_entry": candidate["score"],
         "estimated_holding_minutes": estimate_holding_minutes(
-            candidate["score"],
-            candidate["return_1m_pct"],
-            candidate["return_3m_pct"],
-            candidate["return_5m_pct"],
-        ),
-        "highest_net_pct": -999.0,
-        "last_net_pct": 0.0,
-        "last_liquidation_usdt": 0.0,
+            candidate["score"], candidate["return_1m_pct"],
+            candidate["return_3m_pct"], candidate["return_5m_pct"]),
+        "highest_net_pct": -999.0, "lowest_net_pct": 999.0,
+        "last_net_pct": 0.0, "last_liquidation_usdt": 0.0,
         "last_momentum_score": candidate["score"],
-        "status": "OPEN_PAPER",
+        "latest_momentum": {
+            "score": candidate["score"],
+            "return_1m_pct": candidate["return_1m_pct"],
+            "return_3m_pct": candidate["return_3m_pct"],
+            "return_5m_pct": candidate["return_5m_pct"],
+        },
+        "momentum_weak_cycles": 0, "status": "OPEN_PAPER",
+        "book_imbalance_at_entry": imbalance,
+        "entry_slippage_pct": slippage,
     }, "ok"
 
 
@@ -448,74 +533,135 @@ def mark_position(ex, position, tickers):
     fill = consume_bids(book, position["qty"])
     if not fill:
         return None, "insufficient bid depth to liquidate full position"
-
     gross_quote, sold_base, avg_bid = fill
-    ticker_map = tickers or {}
-    quote_rate, conversion_source = get_quote_usdt_rate(ex, position["quote"], ticker_map)
+    quote_rate, conversion_source = get_quote_usdt_rate(ex, position["quote"], tickers or {})
     if not valid_num(quote_rate):
         return None, "quote conversion unavailable"
 
-    fee_rate = position["entry_fee_rate"]
-    net_quote = gross_quote * (1.0 - fee_rate)
+    exit_fee_rate = safe_float(position.get("exit_fee_rate"), position["entry_fee_rate"])
+    net_quote = gross_quote * (1.0 - exit_fee_rate)
     liquidation_usdt = net_quote * quote_rate
     pnl_usdt = liquidation_usdt - position["entry_cost_usdt"]
     pnl_pct = (pnl_usdt / position["entry_cost_usdt"]) * 100.0
-
     return {
-        "gross_quote": gross_quote,
-        "net_quote": net_quote,
-        "avg_bid": avg_bid,
-        "liquidation_usdt": liquidation_usdt,
-        "pnl_usdt": pnl_usdt,
-        "pnl_pct": pnl_pct,
-        "quote_conversion_source": conversion_source,
+        "gross_quote": gross_quote, "net_quote": net_quote, "avg_bid": avg_bid,
+        "liquidation_usdt": liquidation_usdt, "pnl_usdt": pnl_usdt,
+        "pnl_pct": pnl_pct, "quote_conversion_source": conversion_source,
     }, "ok"
 
 
+def account_snapshot(extra_unrealized=0.0):
+    with state_lock:
+        realized = paper_realized_pnl
+        allocated = sum(p.get("entry_cost_usdt", 0.0) for p in positions.values())
+        unrealized = extra_unrealized
+        balance = PAPER_CAPITAL_USDT + realized
+        free = max(0.0, balance - allocated)
+        equity = balance + unrealized
+        total_pnl = equity - PAPER_CAPITAL_USDT
+        return {
+            "starting_balance_usdt": PAPER_CAPITAL_USDT,
+            "current_balance_usdt": balance,
+            "available_usdt": free,
+            "allocated_to_open_positions_usdt": allocated,
+            "realized_pnl_usdt": realized,
+            "unrealized_pnl_usdt": unrealized,
+            "total_equity_usdt": equity,
+            "total_pnl_usdt": total_pnl,
+            "return_pct": (total_pnl / PAPER_CAPITAL_USDT * 100.0) if PAPER_CAPITAL_USDT else 0.0,
+            "open_positions": len(positions),
+        }
+
+
 def close_position(symbol, mark, reason):
-    global paper_realized_pnl, paper_capital_used
+    global paper_realized_pnl
     with state_lock:
         position = positions.pop(symbol, None)
         if not position:
             return
         pnl = mark["pnl_usdt"]
         paper_realized_pnl += pnl
-        paper_capital_used = max(0.0, paper_capital_used - position["entry_cost_usdt"])
+        closed_at = now_ts()
+        holding_seconds = max(0.0, closed_at - position["opened_at"])
         record = {
             "symbol": symbol,
-            "closed_at": utc_text(),
+            "opened_at_utc": position.get("opened_at_utc"),
+            "closed_at_utc": utc_text(closed_at),
+            "holding_seconds": holding_seconds,
+            "holding_minutes": holding_seconds / 60.0,
             "reason": reason,
+            "entry_price": position["entry_avg_price"],
+            "exit_average_price": mark["avg_bid"],
             "entry_cost_usdt": position["entry_cost_usdt"],
             "exit_value_usdt": mark["liquidation_usdt"],
-            "pnl_usdt": pnl,
-            "pnl_pct": mark["pnl_pct"],
-            "holding_seconds": now_ts() - position["opened_at"],
+            "pnl_usdt": pnl, "pnl_pct": mark["pnl_pct"],
+            "highest_unrealized_pct": position.get("highest_net_pct", 0.0),
+            "lowest_unrealized_pct": position.get("lowest_net_pct", 0.0),
+            "entry_score": position.get("best_score_at_entry"),
+            "last_momentum": position.get("latest_momentum"),
+            "entry_fee_rate": position.get("entry_fee_rate"),
+            "exit_fee_rate": position.get("exit_fee_rate"),
         }
         closed_trades.appendleft(record)
-        last_entry_time[symbol] = now_ts()
+        last_entry_time[symbol] = closed_at
+        snapshot = account_snapshot()
+    persist_state()
 
     message = (
         f"MATU PAPER EXIT\n{symbol}\nReason: {reason}\n"
+        f"Holding time: {holding_seconds/60.0:.2f} min\n"
         f"Net P/L: {pnl:+.5f} USDT ({mark['pnl_pct']:+.3f}%)\n"
-        f"Estimated liquidation: {mark['liquidation_usdt']:.5f} USDT\n"
-        f"Realized paper P/L: {paper_realized_pnl:+.5f} USDT"
+        f"Best/Worst open P/L: {record['highest_unrealized_pct']:+.3f}% / "
+        f"{record['lowest_unrealized_pct']:+.3f}%\n"
+        f"Exit average: {mark['avg_bid']:.10g}\n"
+        f"Liquidation value: {mark['liquidation_usdt']:.5f} USDT\n"
+        f"Realized account P/L: {snapshot['realized_pnl_usdt']:+.5f} USDT\n"
+        f"Paper balance: {snapshot['current_balance_usdt']:.5f} USDT\n"
+        f"Account equity: {snapshot['total_equity_usdt']:.5f} USDT "
+        f"({snapshot['return_pct']:+.3f}%)\n"
+        f"Paper mode only - no real order placed."
     )
     log.info(message.replace("\n", " | "))
-    telegram(message, key=f"exit-{symbol}")
+    telegram(message, key=f"exit-{symbol}-{int(closed_at)}")
+
+
+def update_position_momentum(symbol, metrics):
+    """Called by scanner even when a symbol fails entry filters."""
+    if not metrics:
+        return
+    with state_lock:
+        position = positions.get(symbol)
+        if not position:
+            return
+        position["last_momentum_score"] = metrics["score"]
+        position["latest_momentum"] = {
+            "score": metrics["score"],
+            "return_1m_pct": metrics["return_1m_pct"],
+            "return_3m_pct": metrics["return_3m_pct"],
+            "return_5m_pct": metrics["return_5m_pct"],
+        }
+        weak = (
+            metrics["score"] <= position["best_score_at_entry"] - MOMENTUM_SCORE_DROP
+            and metrics["return_1m_pct"] <= MOMENTUM_WEAK_1M_PCT
+            and metrics["return_3m_pct"] <= MOMENTUM_WEAK_3M_PCT
+        )
+        position["momentum_weak_cycles"] = (
+            position.get("momentum_weak_cycles", 0) + 1 if weak else 0
+        )
 
 
 def position_manager_loop():
-    global manager_exchange
     while True:
         try:
             with state_lock:
-                snapshot = list(positions.items())
+                snapshot = [(symbol, dict(position)) for symbol, position in positions.items()]
             if snapshot:
-                # Fetch all tickers for quote-asset conversion marks.
                 try:
                     tickers = manager_exchange.fetch_tickers()
-                except Exception:
+                except Exception as exc:
+                    log.warning("Position ticker refresh failed: %s", exc)
                     tickers = {}
+                total_unrealized = 0.0
                 for symbol, position in snapshot:
                     mark, error = mark_position(manager_exchange, position, tickers)
                     if not mark:
@@ -527,32 +673,52 @@ def position_manager_loop():
                         if not current:
                             continue
                         current["last_net_pct"] = mark["pnl_pct"]
+                        current["last_net_pnl_usdt"] = mark["pnl_usdt"]
                         current["last_liquidation_usdt"] = mark["liquidation_usdt"]
-                        current["highest_net_pct"] = max(
-                            current["highest_net_pct"], mark["pnl_pct"]
-                        )
-                        age_minutes = (now_ts() - current["opened_at"]) / 60.0
-                        holding_limit = current["estimated_holding_minutes"]
+                        current["highest_net_pct"] = max(current.get("highest_net_pct", -999.0), mark["pnl_pct"])
+                        current["lowest_net_pct"] = min(current.get("lowest_net_pct", 999.0), mark["pnl_pct"])
                         current["last_checked_at"] = utc_text()
+                        age_seconds = now_ts() - current["opened_at"]
+                        age_minutes = age_seconds / 60.0
                         highest = current["highest_net_pct"]
-                        score = current.get("last_momentum_score", 0.0)
+                        weak_cycles = current.get("momentum_weak_cycles", 0)
+                        latest = current.get("latest_momentum") or {}
+                    total_unrealized += mark["pnl_usdt"]
 
                     reason = None
-                    if mark["pnl_pct"] >= TAKE_PROFIT_NET_PCT:
-                        reason = "net take-profit reached"
-                    elif mark["pnl_pct"] <= -STOP_LOSS_NET_PCT:
+                    # Hard risk controls always apply, including during minimum hold.
+                    if mark["pnl_pct"] <= -STOP_LOSS_NET_PCT:
                         reason = "net stop-loss reached"
+                    elif (
+                        latest.get("return_1m_pct", 0.0) <= SEVERE_REVERSAL_1M_PCT
+                        and latest.get("return_3m_pct", 0.0) <= SEVERE_REVERSAL_3M_PCT
+                    ):
+                        reason = "severe momentum reversal"
+                    elif mark["pnl_pct"] >= TAKE_PROFIT_NET_PCT:
+                        reason = "net take-profit reached"
                     elif highest >= TRAIL_ACTIVATION_NET_PCT and (
                         highest - mark["pnl_pct"] >= TRAIL_GIVEBACK_PCT
                     ):
                         reason = "trailing protection"
-                    elif age_minutes >= holding_limit:
-                        reason = "estimated holding window expired"
-                    elif score < (MIN_MOMENTUM_SCORE - 8):
-                        reason = "momentum score deteriorated"
+                    # Ordinary momentum exits need minimum hold AND 3 consecutive
+                    # scanner cycles confirming weakness; no stale score is used.
+                    elif (
+                        age_seconds >= MIN_NORMAL_HOLD_SECONDS
+                        and weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES
+                    ):
+                        reason = "confirmed momentum deterioration"
+                    elif age_minutes >= MAX_HOLDING_MINUTES:
+                        reason = "maximum holding time reached"
 
                     if reason:
                         close_position(symbol, mark, reason)
+
+                # Keep a current equity snapshot in logs at a modest frequency.
+                with state_lock:
+                    still_open = bool(positions)
+                if still_open:
+                    log.debug("Paper account snapshot: %s", account_snapshot(total_unrealized))
+                persist_state()
 
         except Exception:
             log.exception("Position manager loop error")
@@ -560,12 +726,13 @@ def position_manager_loop():
 
 
 def scanner_loop():
-    global scanner_exchange, latest_ranked, last_scan_time, last_scan_error, scan_count, paper_capital_used
+    global latest_ranked, last_scan_time, last_scan_error, scan_count
     while True:
         cycle_start = now_ts()
         try:
             tickers = scanner_exchange.fetch_tickers()
             candidates = []
+            valid_history = 0
 
             for symbol, market in list(markets.items()):
                 ticker = tickers.get(symbol)
@@ -577,8 +744,8 @@ def scanner_loop():
 
                 timestamp = safe_float(ticker.get("timestamp"))
                 if timestamp:
-                    age = max(0.0, now_ts() - timestamp / 1000.0)
-                    if age > MAX_DATA_AGE_SECONDS:
+                    data_age = max(0.0, now_ts() - timestamp / 1000.0)
+                    if data_age > MAX_DATA_AGE_SECONDS:
                         continue
 
                 with state_lock:
@@ -587,22 +754,15 @@ def scanner_loop():
                 quote_rate, _ = get_quote_usdt_rate(scanner_exchange, market["quote"], tickers)
                 if not valid_num(quote_rate):
                     continue
-                candidate = score_candidate(symbol, ticker, quote_rate)
-                if candidate:
-                    candidates.append(candidate)
-                    # Refresh momentum for already-open positions; position management
-                    # remains independent and can exit when momentum deteriorates.
-                    with state_lock:
-                        if symbol in positions:
-                            positions[symbol]["last_momentum_score"] = candidate["score"]
-                            positions[symbol]["latest_momentum"] = {
-                                "score": candidate["score"],
-                                "return_1m_pct": candidate["return_1m_pct"],
-                                "return_3m_pct": candidate["return_3m_pct"],
-                                "return_5m_pct": candidate["return_5m_pct"],
-                            }
+                metrics = calculate_momentum(symbol, ticker, quote_rate)
+                if metrics:
+                    valid_history += 1
+                    update_position_momentum(symbol, metrics)
+                    eligible, reason = entry_eligible(metrics)
+                    if eligible:
+                        candidates.append(metrics)
 
-            candidates.sort(key=lambda x: x["score"], reverse=True)
+            candidates.sort(key=lambda item: item["score"], reverse=True)
             ranked = candidates[:MAX_CANDIDATES_PER_CYCLE]
             with state_lock:
                 latest_ranked = ranked[:20]
@@ -610,8 +770,7 @@ def scanner_loop():
                 last_scan_error = None
                 scan_count += 1
 
-            # Only the best candidates are deeply checked. Existing positions do not
-            # block scanning or candidate ranking.
+            # Candidate scanning and ranking continue independently of open positions.
             for candidate in ranked:
                 with state_lock:
                     if candidate["symbol"] in positions:
@@ -620,9 +779,9 @@ def scanner_loop():
                         break
                     if now_ts() - last_entry_time.get(candidate["symbol"], 0) < ENTRY_COOLDOWN_SECONDS:
                         continue
-                    if candidate["score"] < MIN_MOMENTUM_SCORE:
-                        continue
-                    available = PAPER_CAPITAL_USDT - paper_capital_used
+                    balance = PAPER_CAPITAL_USDT + paper_realized_pnl
+                    allocated = sum(p.get("entry_cost_usdt", 0.0) for p in positions.values())
+                    available = max(0.0, balance - allocated)
                     if available < POSITION_BUDGET_USDT:
                         break
 
@@ -634,12 +793,15 @@ def scanner_loop():
                 with state_lock:
                     if candidate["symbol"] in positions or len(positions) >= MAX_OPEN_POSITIONS:
                         continue
-                    available = PAPER_CAPITAL_USDT - paper_capital_used
+                    balance = PAPER_CAPITAL_USDT + paper_realized_pnl
+                    allocated = sum(p.get("entry_cost_usdt", 0.0) for p in positions.values())
+                    available = max(0.0, balance - allocated)
                     if available < position["entry_cost_usdt"]:
                         continue
                     positions[candidate["symbol"]] = position
-                    paper_capital_used += position["entry_cost_usdt"]
+                persist_state()
 
+                account = account_snapshot()
                 message = (
                     f"MATU PAPER ENTRY\n{candidate['symbol']}\n"
                     f"Allocation: {position['entry_cost_usdt']:.5f} USDT\n"
@@ -647,19 +809,29 @@ def scanner_loop():
                     f"Momentum score: {candidate['score']:.1f}/100\n"
                     f"1m/3m/5m: {candidate['return_1m_pct']:+.3f}% / "
                     f"{candidate['return_3m_pct']:+.3f}% / {candidate['return_5m_pct']:+.3f}%\n"
-                    f"Estimated holding window: {position['estimated_holding_minutes']} min\n"
-                    f"Fee: {position['entry_fee_rate'] * 100:.4f}% ({position['fee_source']})\n"
+                    f"Order-book bid/ask support: {position['book_imbalance_at_entry']:.2f}\n"
+                    f"Estimated holding window: {position['estimated_holding_minutes']} min "
+                    f"(display estimate; max {MAX_HOLDING_MINUTES} min)\n"
+                    f"Minimum normal hold: {MIN_NORMAL_HOLD_SECONDS/60:.1f} min\n"
+                    f"Entry fee: {position['entry_fee_rate']*100:.4f}% ({position['fee_source']})\n"
+                    f"Paper balance: {account['current_balance_usdt']:.5f} USDT\n"
+                    f"Available: {account['available_usdt']:.5f} USDT\n"
+                    f"Realized P/L: {account['realized_pnl_usdt']:+.5f} USDT\n"
                     f"Paper mode only - no real order placed."
                 )
                 log.info(message.replace("\n", " | "))
                 telegram(message, key=f"entry-{candidate['symbol']}")
 
             duration = now_ts() - cycle_start
+            with state_lock:
+                open_count = len(positions)
+                allocated = sum(p.get("entry_cost_usdt", 0.0) for p in positions.values())
+                balance = PAPER_CAPITAL_USDT + paper_realized_pnl
             log.info(
-                "Scan #%s | markets=%s | qualified=%s | open_positions=%s | "
-                "paper_used=%.4f/%.2f USDT | duration=%.2fs",
-                scan_count, len(markets), len(candidates), len(positions),
-                paper_capital_used, PAPER_CAPITAL_USDT, duration
+                "Scan #%s | markets=%s | metrics_ready=%s | qualified=%s | "
+                "open_positions=%s | allocated=%.4f | balance=%.4f | duration=%.2fs",
+                scan_count, len(markets), valid_history, len(candidates),
+                open_count, allocated, balance, duration
             )
 
         except Exception as exc:
@@ -674,16 +846,26 @@ def initialize():
     scanner_exchange = make_exchange()
     manager_exchange = make_exchange()
     markets = load_spot_markets(scanner_exchange)
-    # Separate client for the manager avoids sharing one CCXT client across threads.
     manager_exchange.load_markets()
+    restore_state()
     log.info("MATU initialized: %s active eligible Bitget Spot pairs", len(markets))
     log.info(
         "PAPER MODE | scan=%ss | max positions=%s | target=$%.2f each | "
-        "paper capital=$%.2f | all quote assets",
-        SCAN_INTERVAL_SECONDS, MAX_OPEN_POSITIONS,
-        POSITION_BUDGET_USDT, PAPER_CAPITAL_USDT
+        "starting capital=$%.2f | all quote assets",
+        SCAN_INTERVAL_SECONDS, MAX_OPEN_POSITIONS, POSITION_BUDGET_USDT, PAPER_CAPITAL_USDT
     )
-    log.info("No orders, transfers or withdrawals can be placed by this program.")
+    log.info(
+        "ENTRY: score>=%.1f | 1m/3m/5m positive | order-book ratio>=%.2f | "
+        "max 1m rise=%.2f%% | max 5m rise=%.2f%%",
+        MIN_MOMENTUM_SCORE, MIN_ORDERBOOK_IMBALANCE, MAX_1M_RISE_PCT, MAX_5M_RISE_PCT
+    )
+    log.info(
+        "EXIT: min normal hold=%ss | momentum confirmations=%s | "
+        "expected hold=10-20m | hard max=%sm | TP=%.2f%% | SL=%.2f%% | trail activation=%.2f%%",
+        MIN_NORMAL_HOLD_SECONDS, MOMENTUM_CONFIRMATION_CYCLES, MAX_HOLDING_MINUTES,
+        TAKE_PROFIT_NET_PCT, STOP_LOSS_NET_PCT, TRAIL_ACTIVATION_NET_PCT
+    )
+    log.info("No order placement, transfer or withdrawal methods are called.")
 
 
 def start_workers():
@@ -697,6 +879,7 @@ def start_workers():
         workers_started = True
         telegram(
             f"MATU started in PAPER MODE.\nMarkets loaded: {len(markets)}\n"
+            f"Starting virtual balance: ${PAPER_CAPITAL_USDT:.2f}\n"
             f"Scan interval: {SCAN_INTERVAL_SECONDS}s\n"
             f"Maximum positions: {MAX_OPEN_POSITIONS}\n"
             f"Target allocation: ${POSITION_BUDGET_USDT:.2f} each\n"
@@ -708,10 +891,9 @@ def start_workers():
 @app.route("/")
 def home():
     return jsonify({
-        "app": APP_NAME,
-        "status": "running" if workers_started else "starting",
+        "app": APP_NAME, "status": "running" if workers_started else "starting",
         "mode": "PAPER_ONLY",
-        "message": "All eligible Bitget Spot pairs are scanned continuously.",
+        "message": "All eligible active Bitget Spot markets are scanned continuously.",
     })
 
 
@@ -720,26 +902,38 @@ def ping():
     return jsonify({"ok": True, "app": APP_NAME, "time": utc_text()})
 
 
+@app.route("/account")
+def account_route():
+    with state_lock:
+        open_positions = list(positions.items())
+    unrealized = 0.0
+    for symbol, position in open_positions:
+        unrealized += safe_float(position.get("last_net_pnl_usdt"), 0.0) or 0.0
+    snapshot = account_snapshot(unrealized)
+    snapshot["mode"] = "PAPER_ONLY"
+    snapshot["state_file"] = PAPER_STATE_FILE
+    return jsonify(snapshot)
+
+
 @app.route("/status")
 def status():
     with state_lock:
+        open_list = list(positions.values())
+        allocated = sum(p.get("entry_cost_usdt", 0.0) for p in open_list)
+        unrealized = sum(safe_float(p.get("last_net_pnl_usdt"), 0.0) or 0.0 for p in open_list)
+        account = account_snapshot(unrealized)
         return jsonify({
-            "app": APP_NAME,
-            "mode": "PAPER_ONLY",
-            "workers_started": workers_started,
-            "markets_loaded": len(markets),
-            "scan_count": scan_count,
-            "last_scan_time": last_scan_time,
+            "app": APP_NAME, "mode": "PAPER_ONLY",
+            "workers_started": workers_started, "markets_loaded": len(markets),
+            "scan_count": scan_count, "last_scan_time": last_scan_time,
             "last_scan_error": last_scan_error,
             "scan_interval_seconds": SCAN_INTERVAL_SECONDS,
             "position_check_seconds": POSITION_CHECK_SECONDS,
             "max_open_positions": MAX_OPEN_POSITIONS,
             "position_budget_usdt": POSITION_BUDGET_USDT,
-            "paper_capital_usdt": PAPER_CAPITAL_USDT,
-            "paper_capital_used_usdt": round(paper_capital_used, 8),
-            "paper_capital_free_usdt": round(max(0, PAPER_CAPITAL_USDT - paper_capital_used), 8),
-            "realized_pnl_usdt": round(paper_realized_pnl, 8),
-            "open_positions": list(positions.values()),
+            "account": account,
+            "open_positions": open_list,
+            "qualified_candidates": len(latest_ranked),
         })
 
 
@@ -751,11 +945,7 @@ def positions_route():
 
 @app.route("/markets")
 def markets_route():
-    with state_lock:
-        return jsonify({
-            "count": len(markets),
-            "symbols": list(markets.keys()),
-        })
+    return jsonify({"count": len(markets), "symbols": list(markets.keys())})
 
 
 @app.route("/rankings")
@@ -770,7 +960,6 @@ def history_route():
         return jsonify({"closed_trades": list(closed_trades)})
 
 
-# Start once when imported by Gunicorn or run directly.
 try:
     start_workers()
 except Exception:
