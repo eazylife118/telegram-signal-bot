@@ -13,37 +13,47 @@ import requests
 from flask import Flask, jsonify
 
 # ============================================================
-# MATU - BITGET SPOT MOMENTUM SCANNER
+# MATU - BITGET SPOT MOMENTUM + CANDLE-ACTION SCANNER
 # PAPER MODE ONLY.
 #
 # NEVER places real orders, transfers, or withdraws funds.
 #
-# FEATURES
-# - Scans all eligible active Bitget Spot markets (all quote assets)
-# - Continuous market scanning every 5 seconds
-# - Independent position monitoring every 3 seconds
+# EXISTING FEATURES RETAINED:
+# - All eligible active Bitget Spot markets, all quote assets
+# - Continuous 5-second market scanning
+# - Independent 3-second position monitoring
 # - Maximum 2 simultaneous paper positions, $5 target each
-# - $20 virtual account with balance, free funds, unrealized P/L,
-#   realized P/L, equity and percentage return
-# - 1m/2m momentum entry confirmation and order-book pressure check
+# - $20 virtual account, balance, free funds, P/L and equity
+# - 1m/2m momentum confirmation and order-book pressure
 # - Avoids chasing sharp short-term price spikes
-# - Normal momentum exits require a 2-minute minimum hold
-# - Profit protection overrides the normal minimum hold:
-#   once net P/L becomes positive, the first downward P/L check exits
-# - No fixed take-profit and no trailing take-profit
+# - 2-minute minimum hold for normal momentum exits
+# - Profit protection: first downward P/L check after activation
+# - No fixed take-profit or trailing take-profit
 # - Ordinary stop-loss: 1% net, armed after 60 seconds,
 #   requiring 2 consecutive confirmations
 # - Catastrophic stop-loss: 3% net, immediate
-# - Momentum exit requires 3 consecutive confirmed weak scan cycles
-# - Dynamic estimated hold of 10-20 minutes; hard maximum 30 minutes
-# - Strict full-depth liquidation simulation; partial fills are never
-#   treated as if the entire position had been closed
-# - P/L includes entry fee, estimated exit fee, order-book depth
-#   and quote-to-USDT conversion
-# - Full trade timestamps, holding duration, max favorable/adverse move
+# - Momentum exit: 3 consecutive weak scanner cycles
+# - Dynamic estimated holding window 10-20 minutes
+# - Maximum holding time 30 minutes
+# - Full-depth liquidation simulation
+# - Fees, slippage and quote-to-USDT conversion
 # - JSON state persistence
-# - Flask: /, /ping, /status, /account, /positions, /markets,
-#   /rankings, /history
+# - Telegram notifications
+# - Flask endpoints retained
+#
+# NEW CANDLE FEATURES:
+# - 1m candles fetched and completed candles only are analysed
+# - 5m, 10m, 15m and 20m candles aggregated from 1m data
+# - Bullish candle-action confirmation for entry selection
+# - Recent reaction/support low calculated from completed candles
+# - Structural stop placed below support with an ATR/price buffer
+# - Reject entries if structural stop is too far from entry
+# - Monitor completed red candles after entry
+# - 2 strong red candles plus lower-low confirmation, or
+#   3 consecutive red candles, can trigger an exit
+# - Structural price stop is monitored independently
+#
+# No real order placement exists in this program.
 # ============================================================
 
 APP_NAME = "MATU"
@@ -63,16 +73,43 @@ MIN_24H_QUOTE_VOLUME_USDT = float(os.getenv("MIN_24H_QUOTE_VOLUME_USDT", "0"))
 MAX_DATA_AGE_SECONDS = float(os.getenv("MAX_DATA_AGE_SECONDS", "20"))
 MAX_DEPTH_SLIPPAGE_PCT = float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.50"))
 
-# Entry filters: 1-minute and 2-minute momentum must both be positive.
+# Existing momentum entry filters.
 MIN_MOMENTUM_SCORE = float(os.getenv("MIN_MOMENTUM_SCORE", "62"))
 MAX_1M_RISE_PCT = float(os.getenv("MAX_1M_RISE_PCT", "2.00"))
 MAX_2M_RISE_PCT = float(os.getenv("MAX_2M_RISE_PCT", "3.50"))
 MIN_ORDERBOOK_IMBALANCE = float(os.getenv("MIN_ORDERBOOK_IMBALANCE", "1.05"))
 MIN_1M_VS_2M_RATIO = float(os.getenv("MIN_1M_VS_2M_RATIO", "0.20"))
 
-# NET risk settings. These percentages are based on position entry cost.
-# $5 position: 1% ordinary stop is approximately $0.05.
-# $5 position: 3% catastrophic stop is approximately $0.15.
+# Candle analysis settings.
+CANDLE_TIMEFRAMES_MINUTES = (1, 5, 10, 15, 20)
+CANDLE_FETCH_LIMIT = max(45, int(os.getenv("CANDLE_FETCH_LIMIT", "65")))
+CANDLE_CACHE_SECONDS = max(10, int(os.getenv("CANDLE_CACHE_SECONDS", "20")))
+CANDLE_ENTRY_CHECK_LIMIT = max(5, int(os.getenv("CANDLE_ENTRY_CHECK_LIMIT", "20")))
+CANDLE_MIN_BULLISH_TIMEFRAMES = max(
+    1, min(4, int(os.getenv("CANDLE_MIN_BULLISH_TIMEFRAMES", "2")))
+)
+
+# A solid bullish candle must have a meaningful body and close
+# reasonably near the top of its full high-low range.
+CANDLE_MIN_BODY_RATIO = float(os.getenv("CANDLE_MIN_BODY_RATIO", "0.45"))
+CANDLE_MIN_CLOSE_POSITION = float(os.getenv("CANDLE_MIN_CLOSE_POSITION", "0.65"))
+
+# Structural stop-loss:
+# support is based on recent completed 1-minute candle lows.
+# Stop is placed below support by the greater of the minimum
+# percentage buffer or the ATR-based buffer, capped by the maximum.
+CANDLE_SUPPORT_LOOKBACK = max(3, int(os.getenv("CANDLE_SUPPORT_LOOKBACK", "5")))
+CANDLE_ATR_LOOKBACK = max(5, int(os.getenv("CANDLE_ATR_LOOKBACK", "14")))
+CANDLE_STOP_MIN_BUFFER_PCT = float(os.getenv("CANDLE_STOP_MIN_BUFFER_PCT", "0.10"))
+CANDLE_STOP_ATR_MULTIPLIER = float(os.getenv("CANDLE_STOP_ATR_MULTIPLIER", "0.20"))
+CANDLE_STOP_MAX_BUFFER_PCT = float(os.getenv("CANDLE_STOP_MAX_BUFFER_PCT", "0.35"))
+CANDLE_MAX_STOP_DISTANCE_PCT = float(os.getenv("CANDLE_MAX_STOP_DISTANCE_PCT", "1.25"))
+
+# Completed red candle exit confirmation.
+CANDLE_RED_EXIT_COUNT = max(2, min(5, int(os.getenv("CANDLE_RED_EXIT_COUNT", "3"))))
+CANDLE_RED_BODY_RATIO = float(os.getenv("CANDLE_RED_BODY_RATIO", "0.45"))
+
+# NET risk settings retained.
 STOP_LOSS_NET_PCT = float(os.getenv("STOP_LOSS_NET_PCT", "1.00"))
 CATASTROPHIC_LOSS_NET_PCT = float(os.getenv("CATASTROPHIC_LOSS_NET_PCT", "3.00"))
 
@@ -81,8 +118,6 @@ STOP_LOSS_CONFIRMATION_CHECKS = max(
     1, int(os.getenv("STOP_LOSS_CONFIRMATION_CHECKS", "2"))
 )
 
-# Avoid triggering on insignificant floating-point differences.
-# This is only a numerical tolerance, not an extra confirmation cycle.
 PROFIT_REVERSAL_EPSILON_USDT = max(
     0.0, float(os.getenv("PROFIT_REVERSAL_EPSILON_USDT", "0.000001"))
 )
@@ -128,6 +163,9 @@ worker_lock = threading.Lock()
 markets = {}
 symbol_history = defaultdict(lambda: deque(maxlen=240))
 fee_cache = {}
+candle_cache = {}
+candle_cache_lock = threading.RLock()
+
 last_entry_time = {}
 positions = {}
 closed_trades = deque(maxlen=HISTORY_LIMIT)
@@ -140,7 +178,6 @@ paper_realized_pnl = 0.0
 workers_started = False
 scanner_exchange = None
 manager_exchange = None
-last_account_report_time = 0.0
 
 
 def now_ts():
@@ -171,7 +208,6 @@ def make_exchange():
     }
 
     # Optional credentials are used only for fee lookup.
-    # No order placement, cancellation, transfer or withdrawal calls exist.
     if BITGET_API_KEY and BITGET_SECRET and BITGET_PASSPHRASE:
         config.update({
             "apiKey": BITGET_API_KEY,
@@ -236,7 +272,7 @@ def persist_state():
 
         with state_lock:
             payload = {
-                "version": 2,
+                "version": 3,
                 "starting_capital_usdt": PAPER_CAPITAL_USDT,
                 "realized_pnl_usdt": paper_realized_pnl,
                 "positions": positions,
@@ -282,12 +318,19 @@ def restore_state():
 
             for item in payload.get("positions", {}).values():
                 if item.get("symbol") in markets:
-                    # Older saved positions may not contain the new fields.
                     item.setdefault("profit_protection_armed", False)
                     item.setdefault("last_net_pnl_usdt", None)
                     item.setdefault("stop_loss_confirm_cycles", 0)
                     item.setdefault("momentum_weak_cycles", 0)
                     item.setdefault("severe_reversal_cycles", 0)
+
+                    # Older saved positions have no structural candle stop.
+                    item.setdefault("candle_stop_price", None)
+                    item.setdefault("candle_support_price", None)
+                    item.setdefault("candle_red_count", 0)
+                    item.setdefault("candle_last_checked_at", 0)
+                    item.setdefault("candle_stop_distance_pct", None)
+
                     positions[item["symbol"]] = item
 
             for item in payload.get("closed_trades", [])[:HISTORY_LIMIT]:
@@ -400,7 +443,7 @@ def spread_pct(bid, ask):
 
 
 def calculate_momentum(symbol, ticker, quote_rate):
-    """1m/2m metrics for entries and open-position monitoring."""
+    """Existing 1m/2m momentum metrics."""
     last = safe_float(ticker.get("last"))
     bid = safe_float(ticker.get("bid"))
     ask = safe_float(ticker.get("ask"))
@@ -494,6 +537,369 @@ def estimate_holding_minutes(score, r1, r2):
     return int(max(10, min(20, round(estimate))))
 
 
+# ============================================================
+# CANDLE ANALYSIS
+# ============================================================
+
+def aggregate_ohlcv(candles, minutes):
+    """
+    Aggregate 1-minute OHLCV rows into larger intervals.
+    Each row: [timestamp_ms, open, high, low, close, volume].
+    Only complete aggregate intervals are returned.
+    """
+    if not candles:
+        return []
+
+    interval_ms = minutes * 60 * 1000
+    groups = {}
+
+    for row in candles:
+        if len(row) < 6:
+            continue
+
+        timestamp = safe_float(row[0])
+        o = safe_float(row[1])
+        h = safe_float(row[2])
+        low = safe_float(row[3])
+        close = safe_float(row[4])
+        volume = safe_float(row[5], 0.0)
+
+        if timestamp is None or not all(
+            valid_num(x) for x in (o, h, low, close)
+        ):
+            continue
+
+        bucket = int(timestamp // interval_ms) * interval_ms
+        groups.setdefault(bucket, []).append(
+            [timestamp, o, h, low, close, volume or 0.0]
+        )
+
+    result = []
+    now_ms = int(now_ts() * 1000)
+
+    for bucket in sorted(groups):
+        rows = sorted(groups[bucket], key=lambda x: x[0])
+
+        # Do not use a candle whose timeframe has not fully elapsed.
+        if bucket + interval_ms > now_ms:
+            continue
+
+        # Require the expected number of minute bars for a complete group.
+        if len(rows) < minutes:
+            continue
+
+        result.append([
+            bucket,
+            rows[0][1],
+            max(x[2] for x in rows),
+            min(x[3] for x in rows),
+            rows[-1][4],
+            sum(x[5] for x in rows),
+        ])
+
+    return result
+
+
+def candle_is_solid_bullish(candle):
+    o = candle[1]
+    h = candle[2]
+    low = candle[3]
+    close = candle[4]
+
+    full_range = h - low
+    body = close - o
+
+    if full_range <= 0 or body <= 0:
+        return False
+
+    body_ratio = body / full_range
+    close_position = (close - low) / full_range
+
+    return (
+        body_ratio >= CANDLE_MIN_BODY_RATIO
+        and close_position >= CANDLE_MIN_CLOSE_POSITION
+    )
+
+
+def candle_is_strong_red(candle):
+    o = candle[1]
+    h = candle[2]
+    low = candle[3]
+    close = candle[4]
+
+    full_range = h - low
+    body = o - close
+
+    if full_range <= 0 or body <= 0:
+        return False
+
+    return (body / full_range) >= CANDLE_RED_BODY_RATIO
+
+
+def calculate_atr(candles, lookback):
+    if len(candles) < 2:
+        return None
+
+    ranges = []
+
+    for index in range(1, len(candles)):
+        current = candles[index]
+        previous_close = candles[index - 1][4]
+
+        true_range = max(
+            current[2] - current[3],
+            abs(current[2] - previous_close),
+            abs(current[3] - previous_close),
+        )
+
+        if true_range > 0:
+            ranges.append(true_range)
+
+    if not ranges:
+        return None
+
+    selected = ranges[-lookback:]
+    return sum(selected) / len(selected)
+
+
+def get_candle_data(ex, symbol):
+    """
+    Fetch and cache 1m OHLCV. Larger timeframes are aggregated locally.
+    This keeps the scanner independent of 10m/20m exchange timeframe support.
+    """
+    current = now_ts()
+
+    with candle_cache_lock:
+        cached = candle_cache.get(symbol)
+
+        if cached and current - cached["time"] < CANDLE_CACHE_SECONDS:
+            return cached["data"], "cached"
+
+    try:
+        raw = ex.fetch_ohlcv(
+            symbol,
+            timeframe="1m",
+            limit=CANDLE_FETCH_LIMIT
+        )
+    except Exception as exc:
+        return None, f"OHLCV fetch error: {exc}"
+
+    if not raw or len(raw) < 25:
+        return None, "not enough 1m candle history"
+
+    # Drop the currently forming 1m candle.
+    now_ms = int(now_ts() * 1000)
+    completed_1m = [
+        row for row in raw
+        if safe_float(row[0]) is not None
+        and int(row[0]) + 60_000 <= now_ms
+    ]
+
+    if len(completed_1m) < 20:
+        return None, "not enough completed 1m candles"
+
+    data = {"1m": completed_1m}
+
+    for minutes in (5, 10, 15, 20):
+        data[f"{minutes}m"] = aggregate_ohlcv(
+            completed_1m, minutes
+        )
+
+    with candle_cache_lock:
+        candle_cache[symbol] = {
+            "time": current,
+            "data": data,
+        }
+
+    return data, "fresh"
+
+
+def analyse_candles(ex, symbol):
+    """
+    Candle entry confirmation and structural support calculation.
+    Returns None if the candle setup is not sufficiently bullish.
+    """
+    data, source = get_candle_data(ex, symbol)
+
+    if not data:
+        return None, source
+
+    one = data["1m"]
+
+    if len(one) < max(CANDLE_SUPPORT_LOOKBACK + 1, 5):
+        return None, "insufficient completed 1m candles"
+
+    last = one[-1]
+    previous = one[-2]
+
+    recent_two = one[-2:]
+    solid_bullish_count = sum(
+        1 for candle in recent_two
+        if candle_is_solid_bullish(candle)
+    )
+
+    # Require at least one solid bullish candle in the latest two,
+    # with the latest completed candle not closing below the prior close.
+    if solid_bullish_count < 1:
+        return None, "no solid bullish 1m candle in latest two"
+
+    if last[4] <= previous[4]:
+        return None, "latest 1m candle did not confirm upward price action"
+
+    bullish_timeframes = 0
+    timeframe_details = {}
+
+    for label in ("5m", "10m", "15m", "20m"):
+        rows = data[label]
+
+        if len(rows) < 2:
+            timeframe_details[label] = "insufficient"
+            continue
+
+        bullish = rows[-1][4] > rows[-2][4]
+
+        if bullish:
+            bullish_timeframes += 1
+
+        timeframe_details[label] = bullish
+
+    if bullish_timeframes < CANDLE_MIN_BULLISH_TIMEFRAMES:
+        return None, (
+            f"higher-timeframe candle confirmation weak "
+            f"({bullish_timeframes}/4)"
+        )
+
+    support_rows = one[-CANDLE_SUPPORT_LOOKBACK:]
+    support = min(row[3] for row in support_rows)
+
+    atr = calculate_atr(one, CANDLE_ATR_LOOKBACK)
+
+    if not valid_num(support):
+        return None, "support level unavailable"
+
+    reference_price = last[4]
+
+    if not valid_num(reference_price):
+        return None, "invalid candle reference price"
+
+    minimum_buffer = reference_price * (
+        CANDLE_STOP_MIN_BUFFER_PCT / 100.0
+    )
+
+    atr_buffer = (
+        atr * CANDLE_STOP_ATR_MULTIPLIER
+        if valid_num(atr) else 0.0
+    )
+
+    maximum_buffer = reference_price * (
+        CANDLE_STOP_MAX_BUFFER_PCT / 100.0
+    )
+
+    buffer = min(
+        maximum_buffer,
+        max(minimum_buffer, atr_buffer)
+    )
+
+    stop_price = support - buffer
+
+    if not valid_num(stop_price) or stop_price >= reference_price:
+        return None, "invalid structural stop below support"
+
+    candle_score = (
+        solid_bullish_count * 10.0
+        + bullish_timeframes * 5.0
+        + max(0.0, min(10.0, (last[4] - last[1]) / reference_price * 1000.0))
+    )
+
+    red_count = 0
+    for candle in reversed(one):
+        if candle[4] < candle[1]:
+            red_count += 1
+        else:
+            break
+
+    return {
+        "support_price": support,
+        "stop_price": stop_price,
+        "buffer_price": buffer,
+        "atr": atr,
+        "bullish_timeframes": bullish_timeframes,
+        "timeframe_details": timeframe_details,
+        "solid_bullish_1m_count": solid_bullish_count,
+        "candle_score": candle_score,
+        "latest_1m_close": last[4],
+        "latest_1m_low": last[3],
+        "latest_1m_open": last[1],
+        "latest_1m_high": last[2],
+        "latest_1m_timestamp": last[0],
+        "recent_red_count": red_count,
+        "candle_source": source,
+    }, "ok"
+
+
+def candle_exit_signal(ex, symbol):
+    """
+    Exit signal from completed 1m candles only:
+    - 3 consecutive red candles; OR
+    - 2 strong red candles where the latest close breaks the
+      previous completed candle's low.
+    """
+    data, source = get_candle_data(ex, symbol)
+
+    if not data:
+        return None, source
+
+    one = data["1m"]
+
+    if len(one) < 4:
+        return None, "not enough candles for exit check"
+
+    recent = one[-CANDLE_RED_EXIT_COUNT:]
+    red_count = 0
+
+    for candle in reversed(one):
+        if candle[4] < candle[1]:
+            red_count += 1
+        else:
+            break
+
+    if red_count >= CANDLE_RED_EXIT_COUNT:
+        return {
+            "exit": True,
+            "reason": f"{red_count} consecutive completed red 1m candles",
+            "red_count": red_count,
+            "latest_close": one[-1][4],
+        }, "ok"
+
+    last = one[-1]
+    previous = one[-2]
+
+    two_strong_red = (
+        candle_is_strong_red(previous)
+        and candle_is_strong_red(last)
+        and last[4] < previous[3]
+    )
+
+    if two_strong_red:
+        return {
+            "exit": True,
+            "reason": "two strong red 1m candles with lower-low break",
+            "red_count": max(2, red_count),
+            "latest_close": last[4],
+        }, "ok"
+
+    return {
+        "exit": False,
+        "reason": "no confirmed bearish candle exit",
+        "red_count": red_count,
+        "latest_close": last[4],
+    }, "ok"
+
+
+# ============================================================
+# ORDER BOOK AND FILL SIMULATION
+# ============================================================
+
 def book_imbalance(orderbook):
     bids = (orderbook or {}).get("bids") or []
     asks = (orderbook or {}).get("asks") or []
@@ -585,8 +991,6 @@ def market_minimum_cost(market, quote_rate):
     cost_min = safe_float(((limits.get("cost") or {}).get("min")))
 
     info = market.get("info") or {}
-
-    # Bitget's minTradeUSDT is denominated in USDT.
     min_usdt = safe_float(info.get("minTradeUSDT"))
 
     if min_usdt is not None and min_usdt > 0 and valid_num(quote_rate):
@@ -690,6 +1094,30 @@ def simulate_entry(ex, candidate, tickers):
     if entry_cost_usdt > POSITION_BUDGET_USDT * 1.02:
         return None, "entry exceeds configured allocation"
 
+    # Structural stop is calculated from completed candle lows.
+    candle_data, candle_reason = analyse_candles(ex, symbol)
+
+    if not candle_data:
+        return None, f"candle confirmation failed: {candle_reason}"
+
+    # The stop must be below the actual simulated average entry price.
+    support = candle_data["support_price"]
+    buffer = candle_data["buffer_price"]
+    candle_stop = support - buffer
+
+    if not valid_num(candle_stop) or candle_stop >= avg_price:
+        return None, "structural stop is not below entry price"
+
+    stop_distance_pct = (
+        (avg_price - candle_stop) / avg_price
+    ) * 100.0
+
+    if stop_distance_pct > CANDLE_MAX_STOP_DISTANCE_PCT:
+        return None, (
+            f"structural stop too wide ({stop_distance_pct:.3f}% > "
+            f"{CANDLE_MAX_STOP_DISTANCE_PCT:.3f}%)"
+        )
+
     opened = now_ts()
 
     return {
@@ -728,6 +1156,18 @@ def simulate_entry(ex, candidate, tickers):
         "momentum_weak_cycles": 0,
         "severe_reversal_cycles": 0,
         "stop_loss_confirm_cycles": 0,
+        "candle_stop_price": candle_stop,
+        "candle_support_price": support,
+        "candle_stop_buffer": buffer,
+        "candle_stop_distance_pct": stop_distance_pct,
+        "candle_bullish_timeframes": candle_data["bullish_timeframes"],
+        "candle_solid_bullish_1m_count": (
+            candle_data["solid_bullish_1m_count"]
+        ),
+        "candle_score": candle_data["candle_score"],
+        "candle_red_count": 0,
+        "candle_last_checked_at": 0,
+        "candle_latest_close": candle_data["latest_1m_close"],
         "status": "OPEN_PAPER",
         "book_imbalance_at_entry": imbalance,
         "entry_slippage_pct": slippage,
@@ -786,6 +1226,10 @@ def mark_position(ex, position, tickers):
         "exit_slippage_pct": exit_slippage_pct,
     }, "ok"
 
+
+# ============================================================
+# ACCOUNTING AND POSITION CLOSING
+# ============================================================
 
 def account_snapshot(extra_unrealized=0.0):
     with state_lock:
@@ -860,6 +1304,14 @@ def close_position(symbol, mark, reason):
             "profit_protection_was_armed": position.get(
                 "profit_protection_armed", False
             ),
+            "candle_support_price": position.get("candle_support_price"),
+            "candle_stop_price": position.get("candle_stop_price"),
+            "candle_stop_distance_pct": position.get(
+                "candle_stop_distance_pct"
+            ),
+            "candle_bullish_timeframes": position.get(
+                "candle_bullish_timeframes"
+            ),
         }
 
         closed_trades.appendleft(record)
@@ -886,6 +1338,10 @@ def close_position(symbol, mark, reason):
         f"Exit book slippage: "
         f"{safe_float(mark.get('exit_slippage_pct'), 0.0) or 0.0:+.3f}%\n"
         f"Liquidation value: {mark['liquidation_usdt']:.5f} USDT\n"
+        f"Structural support: "
+        f"{safe_float(position.get('candle_support_price'), 0.0) or 0.0:.10g}\n"
+        f"Structural stop: "
+        f"{safe_float(position.get('candle_stop_price'), 0.0) or 0.0:.10g}\n"
         f"Realized account P/L: "
         f"{snapshot['realized_pnl_usdt']:+.5f} USDT\n"
         f"Paper balance: {snapshot['current_balance_usdt']:.5f} USDT\n"
@@ -898,8 +1354,12 @@ def close_position(symbol, mark, reason):
     telegram(message, key=f"exit-{symbol}-{int(closed_at)}")
 
 
+# ============================================================
+# OPEN-POSITION MOMENTUM AND CANDLE UPDATES
+# ============================================================
+
 def update_position_momentum(symbol, metrics):
-    """Update open-position momentum and count consecutive weak scans."""
+    """Existing open-position momentum and weak-cycle tracking."""
     if not metrics:
         return
 
@@ -967,9 +1427,37 @@ def position_manager_loop():
                         log.warning("Position monitor %s: %s", symbol, error)
                         continue
 
-                    # Determine whether this check is the first downward
-                    # movement AFTER profit protection was already armed.
-                    # The previous P/L is captured before it is overwritten.
+                    age_seconds = now_ts() - position["opened_at"]
+
+                    # Candle exit checks are cached and run at most once
+                    # per configured candle cache interval.
+                    candle_signal = None
+                    last_candle_check = safe_float(
+                        position.get("candle_last_checked_at"), 0.0
+                    ) or 0.0
+
+                    if now_ts() - last_candle_check >= CANDLE_CACHE_SECONDS:
+                        candle_signal, candle_error = candle_exit_signal(
+                            manager_exchange, symbol
+                        )
+
+                        if candle_signal:
+                            with state_lock:
+                                current = positions.get(symbol)
+                                if current:
+                                    current["candle_last_checked_at"] = now_ts()
+                                    current["candle_red_count"] = (
+                                        candle_signal.get("red_count", 0)
+                                    )
+                                    current["candle_latest_close"] = (
+                                        candle_signal.get("latest_close")
+                                    )
+                        elif candle_error != "cached":
+                            log.debug(
+                                "Candle exit check %s: %s",
+                                symbol, candle_error
+                            )
+
                     with state_lock:
                         current = positions.get(symbol)
 
@@ -991,9 +1479,6 @@ def position_manager_loop():
                             < previous_net_pnl - PROFIT_REVERSAL_EPSILON_USDT
                         )
 
-                        # Arm protection as soon as the executable estimated
-                        # liquidation P/L is positive after estimated costs.
-                        # It does not close on the same check that arms it.
                         if (
                             not protection_was_armed
                             and mark["pnl_usdt"] > 0.0
@@ -1025,9 +1510,7 @@ def position_manager_loop():
 
                         current["last_checked_at"] = utc_text()
 
-                        age_seconds = now_ts() - current["opened_at"]
                         age_minutes = age_seconds / 60.0
-
                         highest = current["highest_net_pct"]
                         weak_cycles = current.get("momentum_weak_cycles", 0)
                         severe_cycles = current.get("severe_reversal_cycles", 0)
@@ -1046,29 +1529,45 @@ def position_manager_loop():
                             "stop_loss_confirm_cycles", 0
                         )
 
+                        structural_stop = safe_float(
+                            current.get("candle_stop_price")
+                        )
+
                     total_unrealized += mark["pnl_usdt"]
 
                     reason = None
 
-                    # 1. Catastrophic protection always has priority.
+                    # Priority 1: immediate catastrophic net loss.
                     if mark["pnl_pct"] <= -CATASTROPHIC_LOSS_NET_PCT:
                         reason = "catastrophic net loss protection"
 
-                    # 2. Once profit protection has armed, the first downward
-                    # net P/L movement on a later check triggers an exit.
-                    # This overrides the normal 2-minute minimum hold.
+                    # Priority 2: structural stop below recent support.
+                    elif (
+                        valid_num(structural_stop)
+                        and valid_num(mark.get("best_bid"))
+                        and mark["best_bid"] <= structural_stop
+                    ):
+                        reason = "candle structural support stop broken"
+
+                    # Priority 3: confirmed completed red-candle deterioration.
+                    elif candle_signal and candle_signal.get("exit"):
+                        reason = (
+                            "confirmed bearish candle action: "
+                            + candle_signal.get("reason", "red candle breakdown")
+                        )
+
+                    # Priority 4: first net-profit reversal after arming.
                     elif profit_reversal:
                         reason = "first net-profit reversal protection"
 
-                    # 3. Ordinary stop-loss: 1% net, armed after 60 seconds,
-                    # and requires the configured consecutive confirmations.
+                    # Priority 5: original ordinary net stop-loss.
                     elif (
                         age_seconds >= STOP_LOSS_ARM_SECONDS
                         and stop_loss_cycles >= STOP_LOSS_CONFIRMATION_CHECKS
                     ):
                         reason = "confirmed net stop-loss reached"
 
-                    # 4. Severe adverse momentum reversal while in a loss.
+                    # Priority 6: original severe adverse momentum reversal.
                     elif (
                         age_seconds >= STOP_LOSS_ARM_SECONDS
                         and severe_cycles >= 2
@@ -1076,15 +1575,14 @@ def position_manager_loop():
                     ):
                         reason = "confirmed severe momentum reversal"
 
-                    # 5. Normal momentum deterioration requires the minimum
-                    # hold and 3 consecutive weak scanner cycles.
+                    # Priority 7: original normal momentum deterioration.
                     elif (
                         age_seconds >= MIN_NORMAL_HOLD_SECONDS
                         and weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES
                     ):
                         reason = "confirmed momentum deterioration"
 
-                    # 6. Maximum holding time is a safety cap, not a target.
+                    # Priority 8: original maximum holding-time safety cap.
                     elif age_minutes >= MAX_HOLDING_MINUTES:
                         reason = "maximum holding time reached"
 
@@ -1107,6 +1605,10 @@ def position_manager_loop():
 
         time.sleep(POSITION_CHECK_SECONDS)
 
+
+# ============================================================
+# CONTINUOUS SCANNER
+# ============================================================
 
 def scanner_loop():
     global latest_ranked, last_scan_time, last_scan_error, scan_count
@@ -1164,12 +1666,61 @@ def scanner_loop():
                     if eligible:
                         candidates.append(metrics)
 
+            # First rank by the existing momentum score.
             candidates.sort(
                 key=lambda item: item["score"],
                 reverse=True
             )
 
-            ranked = candidates[:MAX_CANDIDATES_PER_CYCLE]
+            preliminary = candidates[:MAX_CANDIDATES_PER_CYCLE]
+
+            # Candle analysis is applied to the strongest preliminary
+            # candidates only, keeping API load controlled.
+            candle_qualified = []
+
+            for candidate in preliminary[:CANDLE_ENTRY_CHECK_LIMIT]:
+                candle_data, candle_reason = analyse_candles(
+                    scanner_exchange, candidate["symbol"]
+                )
+
+                if not candle_data:
+                    log.debug(
+                        "Candle candidate rejected %s: %s",
+                        candidate["symbol"],
+                        candle_reason,
+                    )
+                    continue
+
+                candidate = dict(candidate)
+                candidate["candle_score"] = candle_data["candle_score"]
+                candidate["candle_bullish_timeframes"] = (
+                    candle_data["bullish_timeframes"]
+                )
+                candidate["candle_support_price"] = (
+                    candle_data["support_price"]
+                )
+                candidate["candle_stop_price"] = (
+                    candle_data["stop_price"]
+                )
+                candidate["candle_solid_bullish_1m_count"] = (
+                    candle_data["solid_bullish_1m_count"]
+                )
+
+                # Combined ranking: momentum remains the main factor.
+                # Candle score adds confirmation rather than replacing it.
+                candidate["combined_score"] = (
+                    candidate["score"]
+                    + min(10.0, candle_data["candle_score"] * 0.10)
+                )
+
+                candle_qualified.append(candidate)
+
+            candle_qualified.sort(
+                key=lambda item: item["combined_score"],
+                reverse=True
+            )
+
+            ranked = candle_qualified[:MAX_CANDIDATES_PER_CYCLE]
 
             with state_lock:
                 latest_ranked = ranked[:20]
@@ -1247,10 +1798,25 @@ def scanner_loop():
                     f"Allocation: {position['entry_cost_usdt']:.5f} USDT\n"
                     f"Entry average: {position['entry_avg_price']:.10g}\n"
                     f"Momentum score: {candidate['score']:.1f}/100\n"
+                    f"Combined momentum/candle score: "
+                    f"{candidate.get('combined_score', candidate['score']):.1f}\n"
                     f"1m/2m: {candidate['return_1m_pct']:+.3f}% / "
                     f"{candidate['return_2m_pct']:+.3f}%\n"
                     f"Order-book bid/ask support: "
                     f"{position['book_imbalance_at_entry']:.2f}\n"
+                    f"Candle confirmation: "
+                    f"{position['candle_bullish_timeframes']}/4 "
+                    f"higher timeframes bullish\n"
+                    f"Solid bullish 1m candles: "
+                    f"{position['candle_solid_bullish_1m_count']}/2\n"
+                    f"Reaction/support level: "
+                    f"{position['candle_support_price']:.10g}\n"
+                    f"Structural stop below support: "
+                    f"{position['candle_stop_price']:.10g}\n"
+                    f"Structural stop distance: "
+                    f"{position['candle_stop_distance_pct']:.3f}%\n"
+                    f"Red candle exit: 3 consecutive red candles, "
+                    f"or 2 strong red candles with lower-low break\n"
                     f"Estimated holding window: "
                     f"{position['estimated_holding_minutes']} min "
                     f"(display estimate; max {MAX_HOLDING_MINUTES} min)\n"
@@ -1291,13 +1857,15 @@ def scanner_loop():
                 balance = PAPER_CAPITAL_USDT + paper_realized_pnl
 
             log.info(
-                "Scan #%s | markets=%s | metrics_ready=%s | qualified=%s | "
+                "Scan #%s | markets=%s | metrics_ready=%s | "
+                "momentum_qualified=%s | candle_qualified=%s | "
                 "open_positions=%s | allocated=%.4f | balance=%.4f | "
                 "duration=%.2fs",
                 scan_count,
                 len(markets),
                 valid_history,
                 len(candidates),
+                len(ranked),
                 open_count,
                 allocated,
                 balance,
@@ -1311,6 +1879,10 @@ def scanner_loop():
         elapsed = now_ts() - cycle_start
         time.sleep(max(0.1, SCAN_INTERVAL_SECONDS - elapsed))
 
+
+# ============================================================
+# STARTUP AND WEB ENDPOINTS
+# ============================================================
 
 def initialize():
     global markets, scanner_exchange, manager_exchange
@@ -1348,6 +1920,29 @@ def initialize():
     )
 
     log.info(
+        "CANDLES: 1m completed candles | aggregated 5m/10m/15m/20m | "
+        "minimum bullish higher timeframes=%s/4 | "
+        "support lookback=%s | maximum structural stop distance=%.2f%%",
+        CANDLE_MIN_BULLISH_TIMEFRAMES,
+        CANDLE_SUPPORT_LOOKBACK,
+        CANDLE_MAX_STOP_DISTANCE_PCT,
+    )
+
+    log.info(
+        "CANDLE STOP: below reaction/support low | min buffer=%.3f%% | "
+        "ATR multiplier=%.2f | max buffer=%.3f%%",
+        CANDLE_STOP_MIN_BUFFER_PCT,
+        CANDLE_STOP_ATR_MULTIPLIER,
+        CANDLE_STOP_MAX_BUFFER_PCT,
+    )
+
+    log.info(
+        "CANDLE EXIT: %s consecutive red candles OR 2 strong red candles "
+        "with lower-low break",
+        CANDLE_RED_EXIT_COUNT,
+    )
+
+    log.info(
         "EXIT: no fixed take-profit | no trailing take-profit | "
         "profit protection=first downward net P/L check after activation | "
         "ordinary SL=-%.2f%% net, armed=%ss, confirmations=%s | "
@@ -1369,7 +1964,7 @@ def initialize():
     )
 
     log.info(
-        "No order placement, transfer or withdrawal methods are called."
+        "PAPER ONLY: no order placement, transfer or withdrawal methods called."
     )
 
 
@@ -1404,6 +1999,9 @@ def start_workers():
             f"Position check interval: {POSITION_CHECK_SECONDS}s\n"
             f"Maximum positions: {MAX_OPEN_POSITIONS}\n"
             f"Target allocation: ${POSITION_BUDGET_USDT:.2f} each\n"
+            f"Candle confirmation: 1m/5m/10m/15m/20m\n"
+            f"Structural stop below recent support\n"
+            f"Red candle exit protection enabled\n"
             f"Profit protection: first downward net P/L check after activation\n"
             f"Ordinary net stop-loss: {STOP_LOSS_NET_PCT:.2f}%\n"
             f"Catastrophic net stop-loss: {CATASTROPHIC_LOSS_NET_PCT:.2f}%\n"
@@ -1458,11 +2056,6 @@ def status():
     with state_lock:
         open_list = list(positions.values())
 
-        allocated = sum(
-            p.get("entry_cost_usdt", 0.0)
-            for p in open_list
-        )
-
         unrealized = sum(
             safe_float(p.get("last_net_pnl_usdt"), 0.0) or 0.0
             for p in open_list
@@ -1485,6 +2078,21 @@ def status():
             "account": account,
             "open_positions": open_list,
             "qualified_candidates": len(latest_ranked),
+            "candle_settings": {
+                "timeframes": list(CANDLE_TIMEFRAMES_MINUTES),
+                "minimum_bullish_higher_timeframes": (
+                    CANDLE_MIN_BULLISH_TIMEFRAMES
+                ),
+                "support_lookback": CANDLE_SUPPORT_LOOKBACK,
+                "maximum_structural_stop_distance_pct": (
+                    CANDLE_MAX_STOP_DISTANCE_PCT
+                ),
+                "red_candle_exit_count": CANDLE_RED_EXIT_COUNT,
+                "red_candle_exit_rule": (
+                    "3 consecutive red candles OR 2 strong red candles "
+                    "with lower-low break"
+                ),
+            },
             "exit_settings": {
                 "fixed_take_profit_enabled": False,
                 "trailing_take_profit_enabled": False,
@@ -1503,6 +2111,10 @@ def status():
                     CATASTROPHIC_LOSS_NET_PCT
                 ),
                 "catastrophic_stop_loss_immediate": True,
+                "structural_candle_stop_enabled": True,
+                "structural_stop_max_distance_pct": (
+                    CANDLE_MAX_STOP_DISTANCE_PCT
+                ),
                 "normal_exit_minimum_hold_seconds": (
                     MIN_NORMAL_HOLD_SECONDS
                 ),
