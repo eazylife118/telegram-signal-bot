@@ -1,9 +1,9 @@
-
 import os
 import time
 import logging
 import threading
 from datetime import datetime, timezone
+from itertools import permutations
 from collections import defaultdict
 
 import ccxt
@@ -11,82 +11,74 @@ import requests
 from flask import Flask, jsonify
 
 # ============================================================
-# MATU - BITGET SPOT TRIANGULAR ARBITRAGE
-# PROFITABLE TELEGRAM SIGNALS ONLY
+# MATU - ALL ELIGIBLE BITGET SPOT TRIANGULAR ARBITRAGE SCANNER
+# READ-ONLY: no order placement, transfers, or withdrawals.
 #
-# READ-ONLY: NEVER places orders or moves funds.
-# Starting asset: USDT
-# Three-leg order-book simulation
-# Account-specific taker fees required
+# All active Spot markets -> complete triangles -> six directions.
+# Ticker screening -> bounded fee lookups -> deep order-book checks.
+# Three-leg simulation includes taker fees and leftover balances.
 # ============================================================
 
 APP_NAME = "MATU"
 PORT = int(os.getenv("PORT", "10000"))
-
 SCAN_INTERVAL = max(5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5")))
-START_CAPITAL = max(1.0, float(os.getenv("START_CAPITAL_USDT", "25")))
-
-MIN_PROFIT_PCT = max(
-    0.0, float(os.getenv("MIN_NET_PROFIT_PCT", "0.10"))
-)
-
+START_CAPITAL_USDT = max(1.0, float(os.getenv("START_CAPITAL_USDT", "20")))
+MIN_NET_PROFIT_PCT = float(os.getenv("MIN_NET_PROFIT_PCT", "0.10"))
 ORDER_BOOK_LIMIT = max(10, min(100, int(os.getenv("ORDER_BOOK_LIMIT", "20"))))
-MAX_DATA_AGE = max(1.0, float(os.getenv("MAX_DATA_AGE_SECONDS", "10")))
-MAX_SLIPPAGE_PCT = max(0.01, float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.50")))
+MAX_DATA_AGE_SECONDS = max(1.0, float(os.getenv("MAX_DATA_AGE_SECONDS", "10")))
+MAX_DEPTH_SLIPPAGE_PCT = max(0.01, float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.50")))
+CANDIDATE_ROUTES_PER_CYCLE = max(10, int(os.getenv("CANDIDATE_ROUTES_PER_CYCLE", "20")))
+FEE_LOOKUPS_PER_CYCLE = max(1, int(os.getenv("FEE_LOOKUPS_PER_CYCLE", "20")))
+FEE_REFRESH_SECONDS = max(300, int(os.getenv("FEE_REFRESH_SECONDS", "3600")))
+FEE_RETRY_SECONDS = max(60, int(os.getenv("FEE_RETRY_SECONDS", "300")))
+SYMBOL_RULES_REFRESH_SECONDS = max(300, int(os.getenv("SYMBOL_RULES_REFRESH_SECONDS", "3600")))
+SYMBOL_RULES_RETRY_SECONDS = max(60, int(os.getenv("SYMBOL_RULES_RETRY_SECONDS", "300")))
+ALERT_COOLDOWN_SECONDS = max(60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800")))
+SEND_CYCLE_REPORTS = os.getenv("SEND_CYCLE_REPORTS", "false").lower() == "true"
+TELEGRAM_CHUNK_SIZE = 3800
+EPSILON = 1e-12
 
-MAX_CANDIDATES = max(5, int(os.getenv("CANDIDATE_ROUTES_PER_CYCLE", "20")))
-ALERT_COOLDOWN = max(60, int(os.getenv("ALERT_COOLDOWN_SECONDS", "1800")))
-
-FEE_REFRESH = max(300, int(os.getenv("FEE_REFRESH_SECONDS", "3600")))
-FEE_RETRY = max(60, int(os.getenv("FEE_RETRY_SECONDS", "300")))
-
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+BITGET_SPOT_SYMBOLS_URL = "https://api.bitget.com/api/v2/spot/public/symbols"
+BITGET_SPOT_TICKERS_URL = "https://api.bitget.com/api/v2/spot/market/tickers"
 
 logging.basicConfig(
-    level=LOG_LEVEL,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
-
 log = logging.getLogger(APP_NAME)
 app = Flask(__name__)
 
-session = requests.Session()
-telegram_session = requests.Session()
-
-lock = threading.RLock()
-start_lock = threading.Lock()
-
+state_lock = threading.RLock()
+scanner_start_lock = threading.Lock()
+state = {
+    "app": APP_NAME, "mode": "READ-ONLY", "running": False, "cycle": 0,
+    "last_scan_utc": None, "assets": 0, "eligible_spot_markets": 0,
+    "triangles_discovered": 0, "directed_routes_discovered": 0,
+    "routes_screened": 0, "routes_deep_checked": 0,
+    "fully_validated_routes": 0, "profitable_routes": 0,
+    "best_opportunity": None, "last_error": None,
+    "telegram_last_delivery": None, "fee_cache_verified": 0,
+    "symbol_rules_count": 0,
+}
 exchange = None
 scanner_thread = None
+public_session = requests.Session()
+telegram_session = requests.Session()
 
-markets = {}
-pair_map = {}
-triangles = []
-
+market_symbols = set()
+market_by_pair = {}
+market_by_id = {}
+assets = set()
+routes = []
 fee_cache = {}
-fee_attempts = {}
-last_alert = {}
+fee_last_attempt = {}
+symbol_rules = {}
+symbol_rules_last_refresh = 0.0
+symbol_rules_last_error = None
+fee_cursor = 0
+last_alert_time = 0.0
+last_alert_key = None
 
-state = {
-    "app": APP_NAME,
-    "mode": "READ-ONLY",
-    "running": False,
-    "cycle": 0,
-    "last_scan_utc": None,
-    "eligible_markets": 0,
-    "triangles": 0,
-    "routes_screened": 0,
-    "routes_checked": 0,
-    "profitable_routes": 0,
-    "best_opportunity": None,
-    "telegram_last_delivery": None,
-    "last_error": None,
-}
-
-
-# ============================================================
-# HELPERS
-# ============================================================
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
@@ -100,772 +92,850 @@ def env_first(*names):
     return ""
 
 
-def telegram_send(message):
+def send_telegram(message):
     token = env_first("BOT_TOKEN")
     chat_id = env_first("TELEGRAM_CHAT_ID", "CHAT_ID")
-
     if not token or not chat_id:
-        log.warning("Telegram credentials missing.")
+        log.warning("Telegram not configured; alert not sent.")
         return False
-
     try:
         response = telegram_session.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            data={
-                "chat_id": chat_id,
-                "text": message,
-                "disable_web_page_preview": True,
-            },
+            data={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
             timeout=15,
         )
-
         response.raise_for_status()
-        result = response.json()
-
-        if not result.get("ok"):
-            log.error("Telegram rejected message: %s", result)
-            return False
-
-        with lock:
-            state["telegram_last_delivery"] = utc_now()
-
-        return True
-
+        payload = response.json()
+        if not payload.get("ok"):
+            log.warning("Telegram API rejected message: %s", payload)
+        return bool(payload.get("ok"))
     except Exception as exc:
-        log.error("Telegram error: %s", exc)
+        log.warning("Telegram delivery failed: %s", exc)
         return False
 
 
-def create_exchange():
-    key = env_first("BITGET_API_KEY")
-    secret = env_first("BITGET_API_SECRET", "BITGET_SECRET")
-    password = env_first(
-        "BITGET_API_PASSPHRASE",
-        "BITGET_PASSPHRASE",
-        "BITGET_PASSWORD",
-    )
+def send_report(lines):
+    chunks, current = [], ""
+    for line in lines:
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) > TELEGRAM_CHUNK_SIZE and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    ok = True
+    for index, chunk in enumerate(chunks, 1):
+        prefix = f"MATU REPORT PART {index}/{len(chunks)}\n" if len(chunks) > 1 else ""
+        ok = send_telegram(prefix + chunk) and ok
+        if index < len(chunks):
+            time.sleep(0.25)
+    return ok
 
-    config = {
+
+def create_exchange():
+    cfg = {
         "enableRateLimit": True,
         "timeout": 20000,
         "options": {"defaultType": "spot"},
     }
-
+    key = env_first("BITGET_API_KEY")
+    secret = env_first("BITGET_API_SECRET", "BITGET_SECRET")
+    password = env_first("BITGET_API_PASSPHRASE", "BITGET_PASSPHRASE", "BITGET_PASSWORD")
     if key and secret and password:
-        config.update({
-            "apiKey": key,
-            "secret": secret,
-            "password": password,
-        })
-        log.info("Bitget API credentials detected.")
+        cfg.update({"apiKey": key, "secret": secret, "password": password})
+        log.info("Bitget credentials detected; private read-only fee lookup enabled.")
     else:
-        log.warning("Account-specific fee verification unavailable.")
+        log.warning(
+            "Bitget credentials incomplete. Public market scanning can run, "
+            "but no route can qualify without verified account taker fees."
+        )
+    return ccxt.bitget(cfg)
 
-    return ccxt.bitget(config)
+
+def refresh_symbol_rules(force=False):
+    global symbol_rules, symbol_rules_last_refresh, symbol_rules_last_error
+    now = time.time()
+    interval = SYMBOL_RULES_RETRY_SECONDS if not symbol_rules or symbol_rules_last_error else SYMBOL_RULES_REFRESH_SECONDS
+    if not force and now - symbol_rules_last_refresh < interval:
+        return bool(symbol_rules)
+    try:
+        response = public_session.get(BITGET_SPOT_SYMBOLS_URL, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if str(payload.get("code")) != "00000":
+            raise RuntimeError(f"Bitget symbols API: {payload.get('code')} {payload.get('msg')}")
+        parsed = {}
+        for row in payload.get("data") or []:
+            sid = str(row.get("symbol") or "").upper()
+            if not sid:
+                continue
+            status = str(row.get("status") or "").lower()
+            try:
+                min_usdt = float(row.get("minTradeUSDT"))
+                if min_usdt <= 0:
+                    min_usdt = None
+            except (TypeError, ValueError):
+                min_usdt = None
+            try:
+                max_market_usdt = float(row.get("maxMarketOrderValue"))
+                if max_market_usdt <= 0:
+                    max_market_usdt = None
+            except (TypeError, ValueError):
+                max_market_usdt = None
+            parsed[sid] = {
+                "min_trade_usdt": min_usdt,
+                "max_market_order_usdt": max_market_usdt,
+                "status": status,
+                "base": str(row.get("baseCoin") or "").upper(),
+                "quote": str(row.get("quoteCoin") or "").upper(),
+            }
+        if not parsed:
+            raise RuntimeError("No usable symbol rules returned by Bitget.")
+        symbol_rules = parsed
+        symbol_rules_last_error = None
+        symbol_rules_last_refresh = now
+        log.info("Loaded %d official Bitget Spot symbol rules.", len(parsed))
+        return True
+    except Exception as exc:
+        symbol_rules_last_error = str(exc)
+        symbol_rules_last_refresh = now
+        log.warning("Symbol rules refresh failed: %s", exc)
+        return bool(symbol_rules)
 
 
-# ============================================================
-# MARKET DISCOVERY
-# ============================================================
-
-def load_markets():
-    global markets, pair_map, triangles
-
+def load_all_spot_markets():
+    global market_symbols, market_by_pair, market_by_id, assets, routes
     exchange.load_markets(reload=True)
-
-    new_markets = {}
-    new_pairs = {}
+    if not refresh_symbol_rules(force=True):
+        raise RuntimeError("Cannot load official Bitget Spot trading rules.")
+    market_symbols, market_by_pair, market_by_id, assets = set(), {}, {}, set()
 
     for symbol, market in exchange.markets.items():
-
-        if market.get("spot") is not True:
+        if market.get("spot") is not True or market.get("active") is not True:
             continue
-
-        if market.get("active") is not True:
-            continue
-
-        base = market.get("base")
-        quote = market.get("quote")
-
+        base, quote = market.get("base"), market.get("quote")
         if not base or not quote or base == quote:
             continue
-
-        new_markets[symbol] = market
-        new_pairs[(base, quote)] = symbol
+        sid = str(market.get("id") or symbol.replace("/", "")).upper()
+        rule = symbol_rules.get(sid)
+        # Require an official rule row; do not silently accept an unknown symbol.
+        if not rule or rule.get("status") != "online":
+            continue
+        if rule.get("base") and rule["base"] != base.upper():
+            continue
+        if rule.get("quote") and rule["quote"] != quote.upper():
+            continue
+        market_symbols.add(symbol)
+        market_by_pair[(base, quote)] = symbol
+        market_by_id[sid] = symbol
+        assets.add(base)
+        assets.add(quote)
 
     adjacency = defaultdict(set)
-
-    for base, quote in new_pairs:
+    for base, quote in market_by_pair:
         adjacency[base].add(quote)
         adjacency[quote].add(base)
 
     found = set()
-
-    # Only triangles that can start and finish in USDT.
-    for first in sorted(adjacency.get("USDT", set())):
-
-        for second in sorted(adjacency.get(first, set())):
-
-            if second in ("USDT", first):
-                continue
-
-            if second not in adjacency.get("USDT", set()):
-                continue
-
-            found.add(tuple(sorted((first, second))))
-
-    new_triangles = []
-
-    for first, second in sorted(found):
-
-        if not (
-            ("USDT", first) in new_pairs or
-            (first, "USDT") in new_pairs
-        ):
-            continue
-
-        if not (
-            (first, second) in new_pairs or
-            (second, first) in new_pairs
-        ):
-            continue
-
-        if not (
-            ("USDT", second) in new_pairs or
-            (second, "USDT") in new_pairs
-        ):
-            continue
-
-        new_triangles.append(("USDT", first, second, "USDT"))
-        new_triangles.append(("USDT", second, first, "USDT"))
-
-    markets = new_markets
-    pair_map = new_pairs
-    triangles = new_triangles
-
-    with lock:
-        state["eligible_markets"] = len(markets)
-        state["triangles"] = len(triangles)
-
-    log.info("Eligible active Spot markets: %d", len(markets))
-    log.info("Directed USDT triangular routes: %d", len(triangles))
+    for a in sorted(adjacency):
+        for b in sorted(x for x in adjacency[a] if x > a):
+            for c in adjacency[a].intersection(adjacency[b]):
+                if c <= b:
+                    continue
+                for order in permutations((a, b, c), 3):
+                    found.add((order[0], order[1], order[2], order[0]))
+    routes = sorted(found)
+    log.info(
+        "MARKET DISCOVERY | assets=%d | active Spot pairs=%d | triangles=%d | directed routes=%d",
+        len(assets), len(market_symbols), len(routes) // 6, len(routes),
+    )
 
 
-def get_symbol(asset_a, asset_b):
-    if (asset_a, asset_b) in pair_map:
-        return pair_map[(asset_a, asset_b)]
+def pair_symbol(source, target):
+    direct = market_by_pair.get((source, target))
+    if direct:
+        return direct, "sell"
+    inverse = market_by_pair.get((target, source))
+    if inverse:
+        return inverse, "buy"
+    return None, None
 
-    if (asset_b, asset_a) in pair_map:
-        return pair_map[(asset_b, asset_a)]
 
-    return None
+def required_symbols(route):
+    found = set()
+    for source, target in zip(route, route[1:]):
+        symbol, _ = pair_symbol(source, target)
+        if symbol:
+            found.add(symbol)
+    return found
 
 
-# ============================================================
-# ACCOUNT TAKER FEE VERIFICATION
-# ============================================================
-
-def get_taker_fee(symbol):
+def refresh_candidate_fees(symbols):
+    global fee_cursor
     now = time.time()
+    ordered = sorted(symbols)
+    if not ordered:
+        return
+    stale = [
+        symbol for symbol in ordered
+        if symbol not in fee_cache or now - fee_last_attempt.get(symbol, 0) >= (
+            FEE_REFRESH_SECONDS if fee_cache.get(symbol, {}).get("status") == "VERIFIED"
+            else FEE_RETRY_SECONDS
+        )
+    ]
+    if not stale:
+        return
+    offset = fee_cursor % len(stale)
+    rotated = stale[offset:] + stale[:offset]
+    selected = rotated[:FEE_LOOKUPS_PER_CYCLE]
+    fee_cursor = (offset + len(selected)) % max(1, len(stale))
 
-    cached = fee_cache.get(symbol)
+    for symbol in selected:
+        fee_last_attempt[symbol] = now
+        try:
+            result = exchange.fetch_trading_fee(symbol)
+            taker = result.get("taker") if isinstance(result, dict) else None
+            if taker is None:
+                raise ValueError("Account-specific taker fee missing from exchange response.")
+            taker = float(taker)
+            if not (0.0 <= taker < 0.05):
+                raise ValueError(f"Unexpected taker fee value: {taker}")
+            fee_cache[symbol] = {
+                "rate": taker, "status": "VERIFIED", "updated": now,
+                "source": "Bitget account-specific CCXT fee endpoint",
+            }
+            log.info("Account taker fee verified: %s = %.6f%%", symbol, taker * 100)
+        except Exception as exc:
+            fee_cache[symbol] = {
+                "rate": None, "status": "UNVERIFIED", "error": str(exc), "updated": now,
+            }
+            log.warning("Fee not verified for %s: %s", symbol, exc)
 
-    if cached and now - cached["time"] < FEE_REFRESH:
-        return cached["fee"]
 
-    previous_attempt = fee_attempts.get(symbol, 0)
-
-    if now - previous_attempt < FEE_RETRY:
-        return None
-
-    fee_attempts[symbol] = now
-
-    if not exchange.apiKey or not exchange.secret or not exchange.password:
-        return None
-
+def fetch_all_tickers():
     try:
-        result = exchange.fetch_trading_fee(symbol)
-
-        fee = result.get("taker")
-
-        if fee is None:
-            log.warning("No verified taker fee for %s", symbol)
-            return None
-
-        fee = float(fee)
-
-        if not 0 <= fee < 0.05:
-            log.warning("Invalid taker fee for %s", symbol)
-            return None
-
-        fee_cache[symbol] = {
-            "fee": fee,
-            "time": now,
-        }
-
-        return fee
-
+        raw = exchange.fetch_tickers()
+        result = {}
+        for symbol, ticker in raw.items():
+            if symbol not in market_symbols:
+                continue
+            try:
+                bid = float(ticker.get("bid") or 0)
+                ask = float(ticker.get("ask") or 0)
+            except (TypeError, ValueError):
+                continue
+            if bid > 0 and ask > 0:
+                result[symbol] = {
+                    "bid": bid, "ask": ask,
+                    "timestamp": ticker.get("timestamp"),
+                }
+        if result:
+            return result
+        raise RuntimeError("CCXT returned no usable two-sided Spot tickers.")
     except Exception as exc:
-        log.warning("Fee lookup failed for %s: %s", symbol, exc)
-        return None
+        log.warning("CCXT all-tickers failed; using Bitget public ticker endpoint: %s", exc)
+        response = public_session.get(BITGET_SPOT_TICKERS_URL, timeout=15)
+        response.raise_for_status()
+        payload = response.json()
+        if str(payload.get("code")) != "00000":
+            raise RuntimeError(f"Bitget tickers API: {payload.get('code')} {payload.get('msg')}")
+        result = {}
+        for row in payload.get("data") or []:
+            sid = str(row.get("symbol") or "").upper()
+            symbol = market_by_id.get(sid)
+            if not symbol:
+                continue
+            try:
+                bid = float(row.get("buyOne") or 0)
+                ask = float(row.get("sellOne") or 0)
+            except (TypeError, ValueError):
+                continue
+            if bid > 0 and ask > 0:
+                result[symbol] = {
+                    "bid": bid, "ask": ask,
+                    "timestamp": int(row["ts"]) if row.get("ts") else None,
+                }
+        if not result:
+            raise RuntimeError("Bitget public ticker fallback returned no usable tickers.")
+        return result
 
 
-# ============================================================
-# TICKER SCREENING
-# ============================================================
-
-def conversion_rate(asset_a, asset_b, tickers):
-
-    symbol = get_symbol(asset_a, asset_b)
-
+def ticker_edge_price(source, target, tickers):
+    symbol, side = pair_symbol(source, target)
     if not symbol:
         return None
-
-    ticker = tickers.get(symbol)
-
-    if not ticker:
+    ticker = tickers.get(symbol) or {}
+    price = ticker.get("bid") if side == "sell" else ticker.get("ask")
+    try:
+        price = float(price)
+    except (TypeError, ValueError):
         return None
-
-    bid = ticker.get("bid")
-    ask = ticker.get("ask")
-
-    if not bid or not ask or bid <= 0 or ask <= 0:
-        return None
-
-    market = markets[symbol]
-
-    if market["base"] == asset_a:
-        return float(bid)
-
-    return 1.0 / float(ask)
+    return price if price > 0 else None
 
 
 def screen_route(route, tickers):
-
-    amount = START_CAPITAL
-
-    for index in range(3):
-
-        rate = conversion_rate(
-            route[index],
-            route[index + 1],
-            tickers,
-        )
-
-        if rate is None:
+    amount = 1.0
+    for source, target in zip(route, route[1:]):
+        price = ticker_edge_price(source, target, tickers)
+        if price is None:
             return None
-
-        amount *= rate
-
-    if amount <= 0:
-        return None
-
-    return ((amount / START_CAPITAL) - 1.0) * 100.0
+        symbol, side = pair_symbol(source, target)
+        amount = amount * price if side == "sell" else amount / price
+    return (amount - 1.0) * 100.0
 
 
-# ============================================================
-# ORDER BOOK VALIDATION
-# ============================================================
-
-def get_order_book(symbol):
-
-    book = exchange.fetch_order_book(
-        symbol,
-        limit=ORDER_BOOK_LIMIT,
-    )
-
+def get_book(symbol):
+    book = exchange.fetch_order_book(symbol, limit=ORDER_BOOK_LIMIT)
     timestamp = book.get("timestamp")
+    if timestamp is None:
+        return book, None
+    timestamp = float(timestamp)
+    timestamp_seconds = timestamp / 1000.0 if timestamp > 10_000_000_000 else timestamp
+    return book, max(0.0, time.time() - timestamp_seconds)
 
-    if timestamp:
-        age = (time.time() * 1000 - timestamp) / 1000
 
-        if age > MAX_DATA_AGE or age < -2:
-            raise RuntimeError("Stale order book: " + symbol)
+def format_amount(symbol, amount):
+    if amount <= 0:
+        raise ValueError("Non-positive order quantity.")
+    text = exchange.amount_to_precision(symbol, amount)
+    rounded = float(text)
+    if rounded <= 0 or rounded > amount + max(EPSILON, amount * 1e-12):
+        raise ValueError("Rounded order quantity is invalid or exceeds available balance.")
+    return rounded, text
 
-    bids = book.get("bids") or []
-    asks = book.get("asks") or []
 
+def sell_depth(amount, bids):
+    remaining, proceeds = amount, 0.0
+    for price, quantity in bids:
+        price, quantity = float(price), float(quantity)
+        if price <= 0 or quantity <= 0:
+            continue
+        take = min(remaining, quantity)
+        proceeds += take * price
+        remaining -= take
+        if remaining <= max(EPSILON, amount * 1e-10):
+            break
+    if remaining > max(EPSILON, amount * 1e-10):
+        raise ValueError("Insufficient bid depth for full sell quantity.")
+    return proceeds
+
+
+def buy_depth(base_amount, asks):
+    remaining, cost = base_amount, 0.0
+    for price, quantity in asks:
+        price, quantity = float(price), float(quantity)
+        if price <= 0 or quantity <= 0:
+            continue
+        take = min(remaining, quantity)
+        cost += take * price
+        remaining -= take
+        if remaining <= max(EPSILON, base_amount * 1e-10):
+            break
+    if remaining > max(EPSILON, base_amount * 1e-10):
+        raise ValueError("Insufficient ask depth for full buy quantity.")
+    return cost
+
+
+def asset_usdt_price(asset, tickers, seen=None):
+    """Conservative ticker mark: sell base at bid; buy base at ask when traversing inverse."""
+    if asset == "USDT":
+        return 1.0
+    seen = set() if seen is None else set(seen)
+    if asset in seen:
+        return None
+    seen.add(asset)
+    neighbors = []
+    for (base, quote), symbol in market_by_pair.items():
+        ticker = tickers.get(symbol) or {}
+        if base == asset and ticker.get("bid"):
+            neighbors.append((quote, float(ticker["bid"])))
+        elif quote == asset and ticker.get("ask"):
+            neighbors.append((base, 1.0 / float(ticker["ask"])))
+    neighbors.sort(key=lambda item: (item[0] != "USDT", item[0]))
+    for next_asset, rate in neighbors:
+        if next_asset == "USDT":
+            return rate
+        tail = asset_usdt_price(next_asset, tickers, seen)
+        if tail is not None and tail > 0:
+            return rate * tail
+    return None
+
+
+def simulate_leg(amount_in, source, target, books, tickers):
+    symbol, side = pair_symbol(source, target)
+    if not symbol:
+        raise ValueError(f"No active Spot market for {source}->{target}.")
+    fee = fee_cache.get(symbol, {})
+    if fee.get("status") != "VERIFIED" or fee.get("rate") is None:
+        raise ValueError(f"Account taker fee not verified for {symbol}.")
+    if symbol not in books:
+        raise ValueError(f"Order book unavailable for {symbol}.")
+    book, age = books[symbol]
+    if age is None or age > MAX_DATA_AGE_SECONDS:
+        raise ValueError(f"Order book timestamp missing/stale for {symbol}.")
+    bids, asks = book.get("bids") or [], book.get("asks") or []
     if not bids or not asks:
-        raise RuntimeError("Empty order book: " + symbol)
+        raise ValueError(f"Empty order book for {symbol}.")
 
-    if bids[0][0] <= 0 or asks[0][0] <= 0:
-        raise RuntimeError("Invalid order book price.")
+    market = exchange.market(symbol)
+    rules = symbol_rules.get(str(market.get("id") or "").upper(), {})
+    minimum_usdt = rules.get("min_trade_usdt")
+    if minimum_usdt is None:
+        raise ValueError(f"Official minTradeUSDT unavailable for {symbol}.")
+    max_market_usdt = rules.get("max_market_order_usdt")
 
-    if bids[0][0] >= asks[0][0]:
-        raise RuntimeError("Crossed order book.")
-
-    return bids, asks
-
-
-# ============================================================
-# DEPTH SIMULATION
-# ============================================================
-
-def simulate_conversion(
-    asset_in,
-    asset_out,
-    amount,
-    symbol,
-    fee,
-    bids,
-    asks,
-):
-
-    market = markets[symbol]
-
-    base = market["base"]
-    quote = market["quote"]
-
-    consumed = 0.0
-    received = 0.0
-
-    if asset_in == base and asset_out == quote:
-
-        # SELL BASE INTO QUOTE USING BIDS
-
-        remaining = amount
-
-        for price, quantity in bids:
-
-            if remaining <= 1e-12:
-                break
-
-            used = min(remaining, float(quantity))
-
-            consumed += used
-            received += used * float(price)
-
-            remaining -= used
-
-        if remaining > max(1e-10, amount * 0.000001):
-            raise RuntimeError("Insufficient bid liquidity.")
-
-        average_price = received / consumed
-
+    if side == "sell":
+        order_qty, qty_text = format_amount(symbol, amount_in)
+        amount_limits = market.get("limits", {}).get("amount", {})
+        min_qty = amount_limits.get("min")
+        max_qty = amount_limits.get("max")
+        if min_qty is not None and order_qty + EPSILON < float(min_qty):
+            raise ValueError(f"Sell quantity below CCXT minimum for {symbol}.")
+        if max_qty is not None and order_qty - EPSILON > float(max_qty):
+            raise ValueError(f"Sell quantity exceeds CCXT maximum for {symbol}.")
+        if rules.get("max_order_qty") and order_qty > rules["max_order_qty"]:
+            raise ValueError(f"Sell quantity exceeds Bitget maximum for {symbol}.")
+        gross_quote = sell_depth(order_qty, bids)
+        notional_quote = gross_quote
+        average_price = gross_quote / order_qty
+        gross_received = gross_quote
+        spent_source = order_qty
         best_price = float(bids[0][0])
-
-        slippage = max(
-            0.0,
-            (best_price - average_price) / best_price * 100,
-        )
-
-    elif asset_in == quote and asset_out == base:
-
-        # BUY BASE USING QUOTE AND ASKS
-
-        remaining = amount
-
-        for price, quantity in asks:
-
-            if remaining <= 1e-12:
-                break
-
-            price = float(price)
-            available = float(quantity)
-
-            affordable = remaining / price
-            used = min(available, affordable)
-
-            cost = used * price
-
-            consumed += cost
-            received += used
-
-            remaining -= cost
-
-        if remaining > max(1e-8, amount * 0.000001):
-            raise RuntimeError("Insufficient ask liquidity.")
-
-        average_price = consumed / received
-
-        best_price = float(asks[0][0])
-
-        slippage = max(
-            0.0,
-            (average_price - best_price) / best_price * 100,
-        )
-
+        slippage = max(0.0, (best_price - average_price) / best_price * 100.0)
     else:
-        raise RuntimeError("Invalid market conversion.")
+        # Estimate the base quantity affordable at ask depth, then round down.
+        remaining_quote, estimated_base = amount_in, 0.0
+        for price, quantity in asks:
+            price, quantity = float(price), float(quantity)
+            if price <= 0 or quantity <= 0:
+                continue
+            take_quote = min(remaining_quote, price * quantity)
+            estimated_base += take_quote / price
+            remaining_quote -= take_quote
+            if remaining_quote <= max(EPSILON, amount_in * 1e-10):
+                break
+        if remaining_quote > max(EPSILON, amount_in * 1e-10):
+            raise ValueError(f"Insufficient ask depth for {symbol}.")
+        order_qty, qty_text = format_amount(symbol, estimated_base)
+        amount_limits = market.get("limits", {}).get("amount", {})
+        min_qty = amount_limits.get("min")
+        max_qty = amount_limits.get("max")
+        if min_qty is not None and order_qty + EPSILON < float(min_qty):
+            raise ValueError(f"Buy quantity below CCXT minimum for {symbol}.")
+        if max_qty is not None and order_qty - EPSILON > float(max_qty):
+            raise ValueError(f"Buy quantity exceeds CCXT maximum for {symbol}.")
+        if rules.get("max_order_qty") and order_qty > rules["max_order_qty"]:
+            raise ValueError(f"Buy quantity exceeds Bitget maximum for {symbol}.")
+        quote_spent = buy_depth(order_qty, asks)
+        if quote_spent > amount_in + max(EPSILON, amount_in * 1e-10):
+            raise ValueError(f"Buy would exceed available quote balance for {symbol}.")
+        notional_quote = quote_spent
+        average_price = quote_spent / order_qty
+        gross_received = order_qty
+        spent_source = quote_spent
+        best_price = float(asks[0][0])
+        slippage = max(0.0, (average_price - best_price) / best_price * 100.0)
 
-    if slippage > MAX_SLIPPAGE_PCT:
-        raise RuntimeError("Depth slippage exceeds limit.")
+    if slippage > MAX_DEPTH_SLIPPAGE_PCT:
+        raise ValueError(f"Depth slippage {slippage:.5f}% exceeds limit {MAX_DEPTH_SLIPPAGE_PCT:.5f}%.")
+    quote_price_usdt = asset_usdt_price(market["quote"], tickers)
+    if quote_price_usdt is None or quote_price_usdt <= 0:
+        raise ValueError(f"Cannot value quote asset {market['quote']} in USDT.")
+    value_usdt = notional_quote * quote_price_usdt
+    if value_usdt + EPSILON < minimum_usdt:
+        raise ValueError(f"Order below Bitget minTradeUSDT: {value_usdt:.8f} < {minimum_usdt}.")
+    if max_market_usdt is not None and value_usdt - EPSILON > max_market_usdt:
+        raise ValueError(f"Order exceeds Bitget maxMarketOrderValue: {value_usdt:.8f} > {max_market_usdt}.")
 
-    if market.get("limits", {}).get("amount", {}).get("min"):
-        minimum = float(market["limits"]["amount"]["min"])
-
-        executed_amount = (
-            consumed if asset_in == base else received
-        )
-
-        if executed_amount + 1e-12 < minimum:
-            raise RuntimeError("Minimum order amount not met.")
-
-    if market.get("limits", {}).get("cost", {}).get("min"):
-        minimum_cost = float(market["limits"]["cost"]["min"])
-
-        quote_value = (
-            consumed if asset_in == quote else received
-        )
-
-        if quote_value + 1e-12 < minimum_cost:
-            raise RuntimeError("Minimum order cost not met.")
-
-    # Conservative fee treatment:
-    # deduct the fee from the received asset on every leg.
-    net_received = received * (1.0 - fee)
-
+    fee_rate = float(fee["rate"])
+    # Conservative simulation assumption: taker fee is deducted from received asset.
+    fee_amount = gross_received * fee_rate
+    net_received = gross_received - fee_amount
     if net_received <= 0:
-        raise RuntimeError("Invalid net conversion.")
+        raise ValueError(f"Fee leaves no positive output for {symbol}.")
+    remainder = max(0.0, amount_in - spent_source)
 
     return {
-        "output": net_received,
-        "fee": fee,
-        "slippage": slippage,
-        "symbol": symbol,
-        "gross_output": received,
+        "symbol": symbol, "from": source, "to": target, "side": side,
+        "fee_rate": fee_rate, "fee_status": "VERIFIED",
+        "qty": qty_text, "order_qty": order_qty,
+        "notional_quote": notional_quote, "actual_value_usdt": value_usdt,
+        "min_order_usdt": minimum_usdt, "max_market_order_usdt": max_market_usdt,
+        "slippage_pct": slippage, "book_age": age,
+        "gross_received": gross_received, "fee_amount": fee_amount,
+        "net_received": net_received, "spent_source": spent_source,
+        "remainder": remainder, "leg_status": "PASS",
+        "fee_currency_assumption": target,
     }
 
 
-# ============================================================
-# FULL THREE-LEG PROFIT VERIFICATION
-# ============================================================
+def evaluate_route(route, books, tickers):
+    start_asset = route[0]
+    start_price_usdt = asset_usdt_price(start_asset, tickers)
+    if start_price_usdt is None or start_price_usdt <= 0:
+        raise ValueError(f"No conservative USDT valuation for starting asset {start_asset}.")
+    # The route starts with an asset already held worth START_CAPITAL_USDT at ticker mark.
+    # No fictitious purchase is added to the three-leg route.
+    start_amount = START_CAPITAL_USDT / start_price_usdt
+    balances = {start_asset: start_amount}
+    amount = start_amount
+    legs = []
 
-def verify_route(route):
+    for number, (source, target) in enumerate(zip(route, route[1:]), 1):
+        leg = simulate_leg(amount, source, target, books, tickers)
+        leg["leg_number"] = number
+        # Subtract the entire input, then restore unspent precision/depth remainder.
+        # This avoids counting the same buy-side remainder twice.
+        balances[source] = balances.get(source, 0.0) - amount + leg["remainder"]
+        if balances[source] < -max(EPSILON, start_amount * 1e-10):
+            raise ValueError(f"Internal balance underflow on {source}.")
+        balances[source] = max(0.0, balances[source])
+        balances[target] = balances.get(target, 0.0) + leg["net_received"]
+        legs.append(leg)
+        amount = leg["net_received"]
 
-    symbols = [
-        get_symbol(route[0], route[1]),
-        get_symbol(route[1], route[2]),
-        get_symbol(route[2], route[3]),
-    ]
+    final_balances = {}
+    total_liquidation_value = 0.0
+    for asset, balance in balances.items():
+        if balance <= EPSILON:
+            continue
+        price = asset_usdt_price(asset, tickers)
+        if price is None or price <= 0:
+            raise ValueError(f"Cannot value residual {asset} in USDT.")
+        value = balance * price
+        final_balances[asset] = {
+            "amount": balance, "value_usdt": value,
+            "valuation_price_usdt": price,
+        }
+        total_liquidation_value += value
 
-    if not all(symbols):
-        raise RuntimeError("Missing trading market.")
+    pnl = total_liquidation_value - START_CAPITAL_USDT
+    pct = pnl / START_CAPITAL_USDT * 100.0
+    fully_validated = (
+        len(legs) == 3
+        and all(leg["leg_status"] == "PASS" and leg["fee_status"] == "VERIFIED" for leg in legs)
+    )
+    status = (
+        "PROFITABLE" if fully_validated and pct >= MIN_NET_PROFIT_PCT
+        else "NOT_PROFITABLE" if fully_validated
+        else "VALIDATION_FAILED"
+    )
+    return {
+        "route": " -> ".join(route), "status": status,
+        "fully_validated": fully_validated,
+        "net_profit_pct": pct, "net_profit_usdt": pnl,
+        "final_portfolio_usdt": total_liquidation_value,
+        "starting_capital_usdt": START_CAPITAL_USDT,
+        "start_amount": start_amount, "starting_asset": start_asset,
+        "starting_asset_mark_usdt": start_price_usdt,
+        "legs": legs, "final_balances": final_balances,
+        "valuation_method": "ticker liquidation-side mark; residual dust may not be fully liquidatable",
+    }
 
-    fees = []
 
-    for symbol in symbols:
-        fee = get_taker_fee(symbol)
+def alert_best_opportunity(best, cycle):
+    global last_alert_time, last_alert_key
+    if not best or best.get("status") != "PROFITABLE":
+        return
+    now = time.time()
+    key = best["route"]
+    if key == last_alert_key and now - last_alert_time < ALERT_COOLDOWN_SECONDS:
+        return
+    if now - last_alert_time < ALERT_COOLDOWN_SECONDS:
+        return
+    message = (
+        "MATU - VERIFIED BITGET SPOT TRIANGULAR OPPORTUNITY\n"
+        f"Cycle: #{cycle}\n"
+        f"Route: {best['route']}\n"
+        f"Estimated net: {best['net_profit_pct']:.5f}%\n"
+        f"Estimated P/L: {best['net_profit_usdt']:.8f} USDT\n"
+        f"Final portfolio: {best['final_portfolio_usdt']:.8f} USDT\n"
+        f"Starting capital: {START_CAPITAL_USDT:.4f} USDT equivalent\n"
+        "All three pair fees verified; order-book simulation passed.\n"
+        "READ-ONLY SIMULATION - NO ORDERS PLACED.\n"
+        "Fee currency is assumed to be the received asset; actual fills may differ."
+    )
+    if send_telegram(message):
+        last_alert_time = now
+        last_alert_key = key
 
-        if fee is None:
-            raise RuntimeError(
-                "Unverified account taker fee: " + symbol
-            )
 
-        fees.append(fee)
+def scan_once():
+    with state_lock:
+        state["cycle"] += 1
+        cycle = state["cycle"]
 
-    amount = START_CAPITAL
-    details = []
-    total_slippage = 0.0
+    tickers = fetch_all_tickers()
+    if not tickers:
+        raise RuntimeError("No valid Bitget Spot ticker snapshot.")
+    screened = []
+    for route in routes:
+        estimate = screen_route(route, tickers)
+        if estimate is not None:
+            screened.append((estimate, route))
+    screened.sort(key=lambda item: item[0], reverse=True)
+    candidates = screened[:CANDIDATE_ROUTES_PER_CYCLE]
 
-    for index, symbol in enumerate(symbols):
+    candidate_symbols = set()
+    for _, route in candidates:
+        candidate_symbols.update(required_symbols(route))
+    refresh_candidate_fees(candidate_symbols)
 
-        asset_in = route[index]
-        asset_out = route[index + 1]
+    valuation_symbols = set()
+    for _, route in candidates:
+        for asset in route[:-1]:
+            symbol, _ = pair_symbol(asset, "USDT")
+            if symbol:
+                valuation_symbols.add(symbol)
+    deep_symbols = sorted(candidate_symbols | valuation_symbols)
 
-        bids, asks = get_order_book(symbol)
+    books, pair_status = {}, {}
+    for symbol in deep_symbols:
+        try:
+            book, age = get_book(symbol)
+            fresh = age is not None and age <= MAX_DATA_AGE_SECONDS
+            good = bool(book.get("bids")) and bool(book.get("asks")) and fresh
+            books[symbol] = (book, age)
+            market_id = str(exchange.market(symbol).get("id") or "").upper()
+            rule = symbol_rules.get(market_id, {})
+            pair_status[symbol] = {
+                "order_book_status": "PASS" if good else "FAIL",
+                "book_age_seconds": age,
+                "fee_status": fee_cache.get(symbol, {}).get("status", "NOT_CHECKED"),
+                "taker_fee": fee_cache.get(symbol, {}).get("rate"),
+                "min_trade_usdt": rule.get("min_trade_usdt"),
+                "error": None if good else "Empty or stale order book/timestamp",
+            }
+        except Exception as exc:
+            pair_status[symbol] = {
+                "order_book_status": "FAIL",
+                "fee_status": fee_cache.get(symbol, {}).get("status", "NOT_CHECKED"),
+                "error": str(exc),
+            }
 
-        result = simulate_conversion(
-            asset_in,
-            asset_out,
-            amount,
-            symbol,
-            fees[index],
-            bids,
-            asks,
-        )
+    results = []
+    for estimate, route in candidates:
+        try:
+            needed = required_symbols(route)
+            missing_fee = [s for s in needed if fee_cache.get(s, {}).get("status") != "VERIFIED"]
+            missing_book = [s for s in needed if s not in books]
+            if missing_fee:
+                raise ValueError("Fee not verified: " + ", ".join(sorted(missing_fee)))
+            if missing_book:
+                raise ValueError("Order book unavailable: " + ", ".join(sorted(missing_book)))
+            result = evaluate_route(route, books, tickers)
+            result["ticker_screen_estimate_pct"] = estimate
+            results.append(result)
+        except Exception as exc:
+            results.append({
+                "route": " -> ".join(route), "status": "REJECTED",
+                "fully_validated": False,
+                "ticker_screen_estimate_pct": estimate,
+                "reason": str(exc),
+            })
 
-        before = amount
-        amount = result["output"]
+    fully = [item for item in results if item.get("fully_validated")]
+    profitable = [item for item in results if item.get("status") == "PROFITABLE"]
+    best = max(fully, key=lambda item: item["net_profit_pct"]) if fully else None
 
-        total_slippage += result["slippage"]
+    snapshot = {
+        "cycle": cycle, "time_utc": utc_now(),
+        "assets": len(assets), "eligible_markets": len(market_symbols),
+        "triangles": len(routes) // 6, "directed_routes": len(routes),
+        "routes_screened": len(screened), "deep_candidates": len(candidates),
+        "deep_symbols": len(deep_symbols), "routes_deep_checked": len(results),
+        "fully_validated": len(fully), "profitable": len(profitable),
+        "best": best,
+        "results": sorted(results, key=lambda item: item.get("net_profit_pct", -999), reverse=True),
+        "pair_status": pair_status,
+        "fees_verified": sum(1 for item in fee_cache.values() if item.get("status") == "VERIFIED"),
+        "fee_symbols_cached": len(fee_cache),
+    }
 
-        details.append({
-            "from": asset_in,
-            "to": asset_out,
-            "symbol": symbol,
-            "input": before,
-            "output": amount,
-            "fee_pct": fees[index] * 100,
-            "slippage_pct": result["slippage"],
+    with state_lock:
+        state.update({
+            "running": True, "last_scan_utc": snapshot["time_utc"],
+            "assets": len(assets), "eligible_spot_markets": len(market_symbols),
+            "triangles_discovered": len(routes) // 6,
+            "directed_routes_discovered": len(routes),
+            "routes_screened": len(screened), "routes_deep_checked": len(results),
+            "fully_validated_routes": len(fully), "profitable_routes": len(profitable),
+            "best_opportunity": best, "last_error": None,
+            "fee_cache_verified": snapshot["fees_verified"],
+            "symbol_rules_count": len(symbol_rules),
         })
 
-    profit = amount - START_CAPITAL
-    profit_pct = profit / START_CAPITAL * 100
+    log.info(
+        "Cycle %d complete | assets=%d pairs=%d triangles=%d routes=%d screened=%d deep=%d valid=%d profitable=%d fee_verified=%d",
+        cycle, len(assets), len(market_symbols), len(routes) // 6, len(routes),
+        len(screened), len(results), len(fully), len(profitable), snapshot["fees_verified"],
+    )
 
-    if profit <= 0:
-        raise RuntimeError("Net profit is not positive.")
+    if best and best.get("status") == "PROFITABLE":
+        alert_best_opportunity(best, cycle)
 
-    if profit_pct < MIN_PROFIT_PCT:
-        raise RuntimeError("Net profit below threshold.")
-
-    return {
-        "route": route,
-        "starting_capital": START_CAPITAL,
-        "final_balance": amount,
-        "net_profit": profit,
-        "net_profit_pct": profit_pct,
-        "legs": details,
-        "total_slippage_pct": total_slippage,
-    }
-
-
-# ============================================================
-# PROFITABLE SIGNAL ONLY
-# ============================================================
-
-def send_profitable_signal(result):
-
-    route = result["route"]
-    route_name = " -> ".join(route)
-
-    now = time.time()
-    previous = last_alert.get(route_name, 0)
-
-    if now - previous < ALERT_COOLDOWN:
-        return False
-
-    lines = [
-        "🟢 MATU PROFITABLE SIGNAL",
-        "",
-        "Exchange: Bitget Spot",
-        "Mode: READ-ONLY",
-        "Strategy: Triangular Arbitrage",
-        "",
-        "ROUTE:",
-        route_name,
-        "",
-        f"Starting capital: {result['starting_capital']:.8f} USDT",
-        f"Expected final balance: {result['final_balance']:.8f} USDT",
-        f"NET PROFIT: +{result['net_profit']:.8f} USDT",
-        f"NET PROFIT: +{result['net_profit_pct']:.4f}%",
-        "",
-        "THREE VERIFIED LEGS:",
-    ]
-
-    for index, leg in enumerate(result["legs"], 1):
-
-        lines.extend([
+    if SEND_CYCLE_REPORTS:
+        lines = [
+            "MATU - ALL ELIGIBLE BITGET SPOT TRIANGULAR SCAN",
+            f"Cycle: #{cycle}", f"Time UTC: {snapshot['time_utc']}",
+            "Mode: READ-ONLY - NO ORDERS OR FUND MOVEMENT",
+            f"Active Spot pairs: {len(market_symbols)}",
+            f"Assets: {len(assets)} | Triangles: {len(routes)//6} | Directed routes: {len(routes)}",
+            f"Screened: {len(screened)} | Deep checked: {len(results)}",
+            f"Fully validated: {len(fully)} | Profitable: {len(profitable)}",
+            f"Verified fee symbols cached: {snapshot['fees_verified']}",
+            f"Starting capital per route: {START_CAPITAL_USDT:.4f} USDT equivalent",
             "",
-            f"LEG {index}: {leg['from']} -> {leg['to']}",
-            f"Market: {leg['symbol']}",
-            f"Input: {leg['input']:.10f}",
-            f"Output: {leg['output']:.10f}",
-            f"Taker fee: {leg['fee_pct']:.4f}%",
-            f"Depth slippage: {leg['slippage_pct']:.4f}%",
-        ])
-
-    lines.extend([
-        "",
-        f"Total depth slippage: {result['total_slippage_pct']:.4f}%",
-        "",
-        "Profit calculated after all three taker fees.",
-        "Order-book depth verified.",
-        "No orders placed.",
-        "READ-ONLY SIGNAL ONLY.",
-        "",
-        f"UTC: {utc_now()}",
-    ])
-
-    if telegram_send("\n".join(lines)):
-        last_alert[route_name] = now
-        log.info(
-            "PROFITABLE SIGNAL SENT: %s | +%.6f USDT | +%.4f%%",
-            route_name,
-            result["net_profit"],
-            result["net_profit_pct"],
-        )
-        return True
-
-    return False
-
-
-# ============================================================
-# SCANNER
-# ============================================================
-
-def scanner_cycle():
-
-    tickers = exchange.fetch_tickers()
-
-    candidates = []
-
-    for route in triangles:
-
-        estimate = screen_route(route, tickers)
-
-        if estimate is None:
-            continue
-
-        # Screen using gross ticker prices only.
-        # Actual signals require complete order-book verification.
-        if estimate <= 0:
-            continue
-
-        candidates.append((estimate, route))
-
-    candidates.sort(key=lambda item: item[0], reverse=True)
-
-    checked = 0
-    profitable = []
-    best = None
-
-    for estimate, route in candidates[:MAX_CANDIDATES]:
-
-        checked += 1
-
-        try:
-            result = verify_route(route)
-
-            if result["net_profit"] <= 0:
-                continue
-
-            profitable.append(result)
-
-            if best is None or result["net_profit_pct"] > best["net_profit_pct"]:
-                best = result
-
-            send_profitable_signal(result)
-
-        except Exception as exc:
-            log.debug(
-                "Route rejected %s: %s",
-                " -> ".join(route),
-                exc,
+            "PAIR CHECKS:",
+        ]
+        for symbol, info in sorted(pair_status.items()):
+            lines.append(
+                f"{symbol} | book={info.get('order_book_status')} | age={info.get('book_age_seconds')} "
+                f"| fee={info.get('fee_status')} | taker={info.get('taker_fee')} "
+                f"| minTradeUSDT={info.get('min_trade_usdt')} | error={info.get('error') or '-'}"
             )
-
-    with lock:
-        state["routes_screened"] = len(candidates)
-        state["routes_checked"] = checked
-        state["profitable_routes"] = len(profitable)
-        state["best_opportunity"] = best
-        state["last_scan_utc"] = utc_now()
-
-    return checked, len(profitable)
+        lines.extend(["", "DEEP-CHECKED ROUTES:"])
+        for item in snapshot["results"]:
+            if item.get("status") == "REJECTED":
+                lines.append(
+                    f"{item['route']} | REJECTED | screen={item.get('ticker_screen_estimate_pct', 0):.5f}% "
+                    f"| reason={item.get('reason', 'unknown')[:220]}"
+                )
+                continue
+            lines.append(
+                f"{item['route']} | {item['status']} | net={item['net_profit_pct']:.5f}% "
+                f"| P/L={item['net_profit_usdt']:.8f} USDT | final={item['final_portfolio_usdt']:.8f} USDT"
+            )
+            for leg in item["legs"]:
+                lines.append(
+                    f" LEG {leg['leg_number']}: {leg['from']}->{leg['to']} {leg['symbol']} "
+                    f"| {leg['side']} | fee={leg['fee_rate']*100:.4f}% "
+                    f"| qty={leg['qty']} | actualValueUSDT={leg['actual_value_usdt']:.6g} "
+                    f"| bookAge={leg['book_age']:.2f}s | slip={leg['slippage_pct']:.4f}%"
+                )
+            lines.append(" FINAL BALANCES (ticker liquidation-side mark):")
+            for asset, value in item["final_balances"].items():
+                lines.append(
+                    f"  {asset}: {value['amount']:.12g} (~{value['value_usdt']:.8f} USDT)"
+                )
+        lines.extend([
+            "", "BEST FULLY VALIDATED ROUTE:",
+            (
+                f"{best['route']} | {best['net_profit_pct']:.5f}% | "
+                f"estimated P/L={best['net_profit_usdt']:.8f} USDT"
+                if best else "NONE - no fully validated route this cycle."
+            ),
+            "", "NOTES:",
+            "- All eligible active Bitget Spot markets are loaded; every complete three-asset triangle is discovered.",
+            "- Every directed route is ticker-screened; only top candidates receive depth checks each cycle.",
+            "- All three pair taker fees must be account-verified; no assumed fee is accepted.",
+            "- Fees are modelled as deducted from the received asset. Actual fee coin/discount requires fill confirmation.",
+            "- Residuals are valued at ticker liquidation-side marks; this is not a guaranteed executable liquidation.",
+            "- Read-only simulation only. No orders, transfers, withdrawals, or fund movement.",
+        ])
+        delivered = send_report(lines)
+        with state_lock:
+            state["telegram_last_delivery"] = {
+                "cycle": cycle, "success": delivered, "time_utc": utc_now(),
+            }
+    return snapshot
 
 
 def scanner_loop():
-
-    global scanner_thread
-
-    with lock:
-        state["running"] = True
-
-    log.info("MATU scanner started in READ-ONLY mode.")
-
-    try:
-        load_markets()
-
-        while True:
-
-            started = time.time()
-
+    global exchange
+    while True:
+        started = time.time()
+        try:
+            if exchange is None:
+                exchange = create_exchange()
+                load_all_spot_markets()
+            refresh_symbol_rules()
+            scan_once()
+        except Exception as exc:
+            log.exception("Scanner cycle failed: %s", exc)
+            with state_lock:
+                state["last_error"] = str(exc)
+                state["running"] = False
             try:
-                checked, profitable = scanner_cycle()
-
-                with lock:
-                    state["cycle"] += 1
-                    state["last_error"] = None
-
-                log.info(
-                    "Cycle %d | Checked: %d | Profitable: %d",
-                    state["cycle"],
-                    checked,
-                    profitable,
-                )
-
-            except Exception as exc:
-
-                log.exception("Scanner cycle error.")
-
-                with lock:
-                    state["last_error"] = str(exc)
-
-            elapsed = time.time() - started
-            time.sleep(max(0.5, SCAN_INTERVAL - elapsed))
-
-    except Exception as exc:
-
-        log.exception("Scanner initialization failed.")
-
-        with lock:
-            state["last_error"] = str(exc)
-            state["running"] = False
+                if exchange is not None:
+                    exchange.close()
+            except Exception:
+                pass
+            exchange = None
+            if SEND_CYCLE_REPORTS:
+                send_report([
+                    "MATU - SCANNER ERROR", f"Time UTC: {utc_now()}",
+                    f"Error: {str(exc)[:1500]}",
+                    "Mode: READ-ONLY. MATU will retry automatically.",
+                ])
+            time.sleep(10)
+        elapsed = time.time() - started
+        time.sleep(max(0.0, SCAN_INTERVAL - elapsed))
 
 
-# ============================================================
-# FLASK STATUS
-# ============================================================
+def start_background_scanner():
+    global scanner_thread
+    with scanner_start_lock:
+        if scanner_thread is not None and scanner_thread.is_alive():
+            return
+        scanner_thread = threading.Thread(
+            target=scanner_loop, name="matu-bitget-spot-scanner", daemon=True,
+        )
+        scanner_thread.start()
+        log.info("MATU background scanner thread started.")
+
+
+@app.before_request
+def ensure_scanner_started():
+    # Also works when the Flask app is served by a single Gunicorn worker.
+    start_background_scanner()
+
 
 @app.route("/")
 def home():
-
-    with lock:
-        snapshot = dict(state)
-
     return jsonify({
-        **snapshot,
-        "message": "MATU is running. Profitable signals only.",
+        "app": APP_NAME,
+        "message": "All eligible Bitget Spot triangular scanner.",
+        "mode": "READ-ONLY",
+        "endpoints": ["/ping", "/status", "/markets"],
     })
 
 
 @app.route("/ping")
 def ping():
-    return jsonify({
-        "status": "ok",
-        "app": APP_NAME,
-        "mode": "READ-ONLY",
-        "time": utc_now(),
-    })
+    return jsonify({"status": "ok", "app": APP_NAME, "time_utc": utc_now()})
 
 
-@app.route("/health")
-def health():
-
-    with lock:
-        running = state["running"]
-        cycle = state["cycle"]
-        error = state["last_error"]
-
-    return jsonify({
-        "healthy": running and error is None,
-        "running": running,
-        "cycle": cycle,
-        "error": error,
-    }), 200 if running and error is None else 503
+@app.route("/status")
+def status():
+    with state_lock:
+        return jsonify(dict(state))
 
 
-# ============================================================
-# STARTUP
-# ============================================================
-
-def start_scanner():
-
-    global exchange, scanner_thread
-
-    with start_lock:
-
-        if scanner_thread and scanner_thread.is_alive():
-            return
-
-        exchange = create_exchange()
-
-        scanner_thread = threading.Thread(
-            target=scanner_loop,
-            daemon=True,
-            name="MATU-Scanner",
-        )
-
-        scanner_thread.start()
+@app.route("/markets")
+def markets():
+    with state_lock:
+        return jsonify({
+            "app": APP_NAME, "mode": state["mode"], "cycle": state["cycle"],
+            "last_scan_utc": state["last_scan_utc"],
+            "assets": sorted(assets),
+            "eligible_spot_markets": len(market_symbols),
+            "triangles_discovered": len(routes) // 6,
+            "directed_routes_discovered": len(routes),
+            "routes_screened": state["routes_screened"],
+            "routes_deep_checked": state["routes_deep_checked"],
+            "fully_validated_routes": state["fully_validated_routes"],
+            "profitable_routes": state["profitable_routes"],
+            "best_opportunity": state["best_opportunity"],
+            "fee_cache_verified": state["fee_cache_verified"],
+            "symbol_rules_count": state["symbol_rules_count"],
+            "last_error": state["last_error"],
+            "telegram_last_delivery": state["telegram_last_delivery"],
+        })
 
 
 if __name__ == "__main__":
-
-    start_scanner()
-
-    app.run(
-        host="0.0.0.0",
-        port=PORT,
-        threaded=True,
-        use_reloader=False,
-    )
+    start_background_scanner()
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
