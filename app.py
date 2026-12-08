@@ -24,8 +24,9 @@ from flask import Flask, jsonify
 # - Maximum 2 simultaneous paper positions, 10 USDT target each
 # - 20 USDT virtual account with balance, free funds, unrealized P/L,
 #   realized P/L, equity and percentage return
-# - Strong 1m entry momentum (3% to 10%) with 2m, 20s, pullback,
-#   spread, order-book and depth confirmation
+# - Flexible 1m-only momentum entry check (>=0.50%, with a 10% spike cap)
+# - No 20-second or 2-minute momentum confirmation requirement
+# - Spread, reasonable pullback, order-book and depth safeguards
 # - 3-minute minimum for NORMAL exits; stop-loss/emergency exits override
 # - Fixed 0.30 USDT NET stop-loss per position, checked every manager cycle
 # - At +3% NET, arm a profit floor and tight reversal protection; let winners run
@@ -59,14 +60,13 @@ MIN_24H_QUOTE_VOLUME_USDT = float(os.getenv("MIN_24H_QUOTE_VOLUME_USDT", "0"))
 MAX_DATA_AGE_SECONDS = float(os.getenv("MAX_DATA_AGE_SECONDS", "20"))
 MAX_DEPTH_SLIPPAGE_PCT = float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.50"))
 
-# Entry filters: user wants genuine strong one-minute momentum, not slow
-# 1m/2m-only signals. Above 5% is allowed up to a 10% one-minute safety cap.
-MIN_MOMENTUM_SCORE = float(os.getenv("MIN_MOMENTUM_SCORE", "62"))
-MIN_1M_MOMENTUM_PCT = float(os.getenv("MATU_MIN_1M_MOMENTUM_PCT", "3.00"))
+# Entry filters: the ONLY momentum measurement is the latest 1-minute change.
+# 0.50% is a flexible starting threshold; 10% is a safety cap against chasing
+# an extreme one-minute spike. Momentum score ranks candidates; it is not a
+# second hard entry gate.
+MIN_1M_MOMENTUM_PCT = float(os.getenv("MATU_ONE_MINUTE_MIN_PCT", "0.50"))
 MAX_1M_RISE_PCT = float(os.getenv("MATU_MAX_1M_RISE_PCT", "10.00"))
-MAX_2M_RISE_PCT = float(os.getenv("MATU_MAX_2M_RISE_PCT", "12.00"))
-MIN_20S_MOMENTUM_PCT = float(os.getenv("MATU_MIN_20S_MOMENTUM_PCT", "0.10"))
-MAX_PULLBACK_FROM_1M_HIGH_PCT = float(os.getenv("MATU_MAX_PULLBACK_FROM_1M_HIGH_PCT", "0.35"))
+MAX_PULLBACK_FROM_1M_HIGH_PCT = float(os.getenv("MATU_ONE_MINUTE_PULLBACK_MAX_PCT", "0.75"))
 MIN_ORDERBOOK_IMBALANCE = float(os.getenv("MIN_ORDERBOOK_IMBALANCE", "1.05"))
 
 # Risk/exit settings. P/L values are NET estimates after both-side trading fees.
@@ -82,9 +82,7 @@ MIN_NORMAL_HOLD_SECONDS = max(180, int(os.getenv("MATU_MIN_NORMAL_HOLD_SECONDS",
 MOMENTUM_CONFIRMATION_CYCLES = max(2, int(os.getenv("MOMENTUM_CONFIRMATION_CYCLES", "3")))
 MOMENTUM_SCORE_DROP = float(os.getenv("MOMENTUM_SCORE_DROP", "12"))
 MOMENTUM_WEAK_1M_PCT = float(os.getenv("MOMENTUM_WEAK_1M_PCT", "-0.10"))
-MOMENTUM_WEAK_2M_PCT = float(os.getenv("MOMENTUM_WEAK_2M_PCT", "-0.05"))
 SEVERE_REVERSAL_1M_PCT = float(os.getenv("SEVERE_REVERSAL_1M_PCT", "-1.20"))
-SEVERE_REVERSAL_2M_PCT = float(os.getenv("SEVERE_REVERSAL_2M_PCT", "-1.00"))
 MAX_HOLDING_MINUTES = max(10, int(os.getenv("MAX_HOLDING_MINUTES", "30")))
 
 ENTRY_COOLDOWN_SECONDS = int(os.getenv("ENTRY_COOLDOWN_SECONDS", "180"))
@@ -343,73 +341,67 @@ def spread_pct(bid, ask):
 
 
 def calculate_momentum(symbol, ticker, quote_rate):
-    """1m/2m metrics for entries and open-position monitoring."""
+    """Calculate the latest 1-minute momentum only; no 20s/2m confirmation."""
     last = safe_float(ticker.get("last"))
     bid = safe_float(ticker.get("bid"))
     ask = safe_float(ticker.get("ask"))
     if not all(valid_num(v) for v in (last, bid, ask)) or ask < bid:
         return None
+
     hist = symbol_history[symbol]
     r1 = pct_change(last, price_at(hist, 60))
-    r2 = pct_change(last, price_at(hist, 120))
-    r20 = pct_change(last, price_at(hist, 20))
-    if r1 is None or r2 is None or r20 is None:
+    if r1 is None:
         return None
+
     cutoff_1m = now_ts() - 60.0
     recent_prices = [price for ts, price in hist if ts >= cutoff_1m]
     recent_high = max([last] + recent_prices)
     pullback_from_1m_high = pct_change(last, recent_high)
     if pullback_from_1m_high is None:
         return None
+
     spread = spread_pct(bid, ask)
     if spread is None:
         return None
     quote_volume = safe_float(ticker.get("quoteVolume"), 0.0) or 0.0
     volume_usdt = quote_volume * quote_rate
-    acceleration = r1 - (r2 / 2.0)
-    raw = (r1 * 10.0) + (r2 * 6.0) + (acceleration * 5.0)
+
+    # Score is for ranking, not a separate pass/fail momentum threshold.
     liquidity_bonus = max(0.0, min(10.0, math.log10(max(volume_usdt, 1.0)) - 4.0))
-    score = max(0.0, min(100.0, raw + liquidity_bonus - spread * 18.0 + 45.0))
+    score = max(0.0, min(100.0, 50.0 + (r1 * 12.0) + liquidity_bonus - spread * 18.0))
     return {
         "symbol": symbol, "last": last, "bid": bid, "ask": ask,
         "spread_pct": spread, "quote_volume_usdt": volume_usdt,
-        "return_1m_pct": r1, "return_2m_pct": r2,
-        "return_20s_pct": r20,
+        "return_1m_pct": r1,
         "pullback_from_1m_high_pct": pullback_from_1m_high,
         "recent_1m_high": recent_high,
-        "acceleration": acceleration, "score": score, "quote_rate": quote_rate,
+        "score": score, "quote_rate": quote_rate,
     }
 
 
 def entry_eligible(metrics):
     if not metrics:
-        return False, "insufficient 1m/2m history"
+        return False, "waiting for 1-minute price history"
     if metrics["spread_pct"] > MAX_SPREAD_PCT:
         return False, "spread too wide"
     if MIN_24H_QUOTE_VOLUME_USDT > 0 and metrics["quote_volume_usdt"] < MIN_24H_QUOTE_VOLUME_USDT:
         return False, "24h volume below configured floor"
-    r1, r2 = metrics["return_1m_pct"], metrics["return_2m_pct"]
-    r20 = metrics.get("return_20s_pct", -999.0)
+
+    r1 = metrics["return_1m_pct"]
     pullback = metrics.get("pullback_from_1m_high_pct", -999.0)
     if r1 < MIN_1M_MOMENTUM_PCT:
-        return False, "1m momentum below strong-entry threshold"
-    if r1 > MAX_1M_RISE_PCT or r2 > MAX_2M_RISE_PCT:
-        return False, "one-minute/two-minute move exceeds safety extension cap"
-    if r2 <= 0:
-        return False, "2m trend is not positive confirmation"
-    if r20 < MIN_20S_MOMENTUM_PCT:
-        return False, "last 20s momentum is not continuing upward"
+        return False, "1m momentum below flexible threshold"
+    if r1 > MAX_1M_RISE_PCT:
+        return False, "one-minute move exceeds safety extension cap"
     if pullback < -MAX_PULLBACK_FROM_1M_HIGH_PCT:
         return False, "price has pulled back too far from its 1m high"
-    if metrics["score"] < MIN_MOMENTUM_SCORE:
-        return False, "momentum score below threshold"
     return True, "eligible"
 
 
-def estimate_holding_minutes(score, r1, r2):
+def estimate_holding_minutes(score, r1):
     """Display-only estimate, not a promise or automatic early-exit timer."""
-    strength = max(0.0, min(1.0, (score - MIN_MOMENTUM_SCORE) / 25.0))
-    consistency = 1.0 if min(r1, r2) > 0 else 0.0
+    strength = max(0.0, min(1.0, (score - 55.0) / 35.0))
+    consistency = 1.0 if r1 > 0 else 0.0
     estimate = 10.0 + strength * 8.0 + consistency * 2.0
     return int(max(10, min(20, round(estimate))))
 
@@ -555,8 +547,7 @@ def simulate_entry(ex, candidate, tickers):
         "opened_at": opened, "opened_at_utc": utc_text(opened),
         "best_score_at_entry": candidate["score"],
         "estimated_holding_minutes": estimate_holding_minutes(
-            candidate["score"], candidate["return_1m_pct"],
-            candidate["return_2m_pct"]),
+            candidate["score"], candidate["return_1m_pct"]),
         "highest_net_pct": -999.0, "lowest_net_pct": 999.0,
         "last_net_pct": 0.0, "last_net_pnl_usdt": 0.0,
         "last_liquidation_usdt": 0.0,
@@ -566,8 +557,6 @@ def simulate_entry(ex, candidate, tickers):
         "latest_momentum": {
             "score": candidate["score"],
             "return_1m_pct": candidate["return_1m_pct"],
-            "return_2m_pct": candidate["return_2m_pct"],
-            "return_20s_pct": candidate.get("return_20s_pct"),
             "pullback_from_1m_high_pct": candidate.get("pullback_from_1m_high_pct"),
         },
         "momentum_weak_cycles": 0, "status": "OPEN_PAPER",
@@ -693,7 +682,7 @@ def close_position(symbol, mark, reason):
 
 
 def update_position_momentum(symbol, metrics):
-    """Update open-position momentum and count consecutive weak/reversal scans."""
+    """Update open-position momentum using the same 1-minute measure as entry."""
     if not metrics:
         return
     with state_lock:
@@ -704,22 +693,16 @@ def update_position_momentum(symbol, metrics):
         position["latest_momentum"] = {
             "score": metrics["score"],
             "return_1m_pct": metrics["return_1m_pct"],
-            "return_2m_pct": metrics["return_2m_pct"],
-            "return_20s_pct": metrics.get("return_20s_pct"),
             "pullback_from_1m_high_pct": metrics.get("pullback_from_1m_high_pct"),
         }
         weak = (
             metrics["score"] <= position["best_score_at_entry"] - MOMENTUM_SCORE_DROP
             and metrics["return_1m_pct"] <= MOMENTUM_WEAK_1M_PCT
-            and metrics["return_2m_pct"] <= MOMENTUM_WEAK_2M_PCT
         )
         position["momentum_weak_cycles"] = (
             position.get("momentum_weak_cycles", 0) + 1 if weak else 0
         )
-        severe = (
-            metrics["return_1m_pct"] <= SEVERE_REVERSAL_1M_PCT
-            and metrics["return_2m_pct"] <= SEVERE_REVERSAL_2M_PCT
-        )
+        severe = metrics["return_1m_pct"] <= SEVERE_REVERSAL_1M_PCT
         position["severe_reversal_cycles"] = (
             position.get("severe_reversal_cycles", 0) + 1 if severe else 0
         )
@@ -781,7 +764,7 @@ def position_manager_loop():
                     # Catastrophic protection remains immediate for exceptional gaps.
                     elif mark["pnl_pct"] <= -CATASTROPHIC_LOSS_NET_PCT:
                         reason = "catastrophic net loss protection"
-                    # A confirmed severe 1m/2m reversal can also force an emergency exit.
+                    # A confirmed severe 1-minute reversal can also force an emergency exit.
                     elif severe_cycles >= 2 and mark["pnl_pct"] <= -1.50:
                         reason = "emergency confirmed severe momentum reversal"
                     # All normal exits respect the full 3-minute minimum.
@@ -894,10 +877,8 @@ def scanner_loop():
                     f"MATU PAPER ENTRY\n{candidate['symbol']}\n"
                     f"Allocation: {position['entry_cost_usdt']:.5f} USDT\n"
                     f"Entry average: {position['entry_avg_price']:.10g}\n"
-                    f"Momentum score: {candidate['score']:.1f}/100\n"
-                    f"1m/2m/20s: {candidate['return_1m_pct']:+.3f}% / "
-                    f"{candidate['return_2m_pct']:+.3f}% / "
-                    f"{candidate.get('return_20s_pct', 0.0):+.3f}%\n"
+                    f"Momentum score: {candidate['score']:.1f}/100 (ranking)\n"
+                    f"1-minute momentum: {candidate['return_1m_pct']:+.3f}%\n"
                     f"Pullback from 1m high: {candidate.get('pullback_from_1m_high_pct', 0.0):+.3f}%\n"
                     f"Order-book bid/ask support: {position['book_imbalance_at_entry']:.2f}\n"
                     f"Estimated holding window: {position['estimated_holding_minutes']} min "
@@ -947,10 +928,10 @@ def initialize():
         SCAN_INTERVAL_SECONDS, MAX_OPEN_POSITIONS, POSITION_BUDGET_USDT, PAPER_CAPITAL_USDT
     )
     log.info(
-        "ENTRY: score>=%.1f | 1m>=%.2f%% | 2m positive | 20s>=%.2f%% | "
-        "1m-high pullback<=%.2f%% | order-book ratio>=%.2f | max 1m=%.2f%%",
-        MIN_MOMENTUM_SCORE, MIN_1M_MOMENTUM_PCT, MIN_20S_MOMENTUM_PCT,
-        MAX_PULLBACK_FROM_1M_HIGH_PCT, MIN_ORDERBOOK_IMBALANCE, MAX_1M_RISE_PCT
+        "ENTRY: 1m momentum>=%.2f%% (score ranks only) | 1m-high pullback<=%.2f%% | "
+        "order-book ratio>=%.2f | max 1m safety cap=%.2f%%",
+        MIN_1M_MOMENTUM_PCT, MAX_PULLBACK_FROM_1M_HIGH_PCT,
+        MIN_ORDERBOOK_IMBALANCE, MAX_1M_RISE_PCT
     )
     log.info(
         "EXIT: normal min hold=%ss | fixed NET SL=%.2f USDT immediate | "
@@ -1033,7 +1014,9 @@ def status():
             "profit_protection_activation_net_pct": TAKE_PROFIT_NET_PCT,
             "profit_reversal_giveback_pct_points": PROFIT_REVERSAL_GIVEBACK_PCT,
             "minimum_normal_hold_seconds": MIN_NORMAL_HOLD_SECONDS,
+            "momentum_window_seconds": 60,
             "minimum_1m_momentum_pct": MIN_1M_MOMENTUM_PCT,
+            "maximum_1m_momentum_pct": MAX_1M_RISE_PCT,
             "account": account,
             "open_positions": open_list,
             "qualified_candidates": len(latest_ranked),
