@@ -24,9 +24,11 @@ from flask import Flask, jsonify
 # - Maximum 2 simultaneous paper positions, $5 target each
 # - $20 virtual account with balance, free funds, unrealized P/L,
 #   realized P/L, equity and percentage return
-# - Early-entry detection from 20-second acceleration with 60-second context
+# - Scans every 5 seconds using live ticker/order-book data
+# - 15m is the minimum entry timeframe; 1h supplies broader trend context
+# - Developing 15m candles can qualify before candle close; signals are labelled provisional
 # - 1m/2m readings remain available for position-exit monitoring only
-# - Does not wait for multiple bullish candles or chase established surges
+# - Fast preliminary screening narrows the universe before rate-limited OHLCV checks
 # - 2-minute minimum hold for all NORMAL exits
 # - Momentum exit requires 3 consecutive confirmed weak scan cycles
 # - Immediate exit only for catastrophic loss; ordinary stop-loss is armed
@@ -58,10 +60,9 @@ MIN_24H_QUOTE_VOLUME_USDT = float(os.getenv("MIN_24H_QUOTE_VOLUME_USDT", "0"))
 MAX_DATA_AGE_SECONDS = float(os.getenv("MAX_DATA_AGE_SECONDS", "20"))
 MAX_DEPTH_SLIPPAGE_PCT = float(os.getenv("MAX_DEPTH_SLIPPAGE_PCT", "0.50"))
 
-# EARLY-MOMENTUM ENTRY FILTERS
-# The latest 20 seconds detect the initial impulse; the latest 60 seconds
-# provide context. A coin does not need to be strongly green over the full
-# minute, but the current impulse must be accelerating.
+# LIVE PRE-SCREEN FILTERS
+# Live ticker data is screened every 5 seconds. Only the strongest early
+# candidates are then checked against 15m and 1h candle context.
 MIN_20S_MOMENTUM_PCT = float(os.getenv("MATU_MIN_20S_MOMENTUM_PCT", "0.10"))
 MIN_60S_CONTEXT_PCT = float(os.getenv("MATU_MIN_60S_CONTEXT_PCT", "-0.15"))
 MAX_20S_RISE_PCT = float(os.getenv("MATU_MAX_20S_RISE_PCT", "0.80"))
@@ -69,6 +70,9 @@ MAX_60S_RISE_PCT = float(os.getenv("MATU_MAX_60S_RISE_PCT", "1.50"))
 MIN_ACCELERATION_PCT = float(os.getenv("MATU_MIN_ACCELERATION_PCT", "0.08"))
 MAX_PULLBACK_FROM_60S_HIGH_PCT = float(os.getenv("MATU_MAX_PULLBACK_60S_PCT", "0.35"))
 MIN_ORDERBOOK_IMBALANCE = float(os.getenv("MIN_ORDERBOOK_IMBALANCE", "1.05"))
+MAX_TIMEFRAME_CHECKS_PER_CYCLE = max(1, int(os.getenv("MATU_MAX_TIMEFRAME_CHECKS_PER_CYCLE", "2")))
+TIMEFRAME_15M_CACHE_SECONDS = max(30, int(os.getenv("MATU_15M_CACHE_SECONDS", "60")))
+TIMEFRAME_1H_CACHE_SECONDS = max(60, int(os.getenv("MATU_1H_CACHE_SECONDS", "300")))
 
 # Risk/exit settings. P/L values are NET estimates after both-side fees.
 TAKE_PROFIT_NET_PCT = float(os.getenv("TAKE_PROFIT_NET_PCT", "0.80"))
@@ -115,6 +119,7 @@ worker_lock = threading.Lock()
 markets = {}
 symbol_history = defaultdict(lambda: deque(maxlen=240))
 fee_cache = {}
+timeframe_cache = {}
 last_entry_time = {}
 positions = {}
 closed_trades = deque(maxlen=HISTORY_LIMIT)
@@ -377,9 +382,125 @@ def calculate_momentum(symbol, ticker, quote_rate):
     }
 
 
+def ema(values, period):
+    if len(values) < period:
+        return None
+    alpha = 2.0 / (period + 1.0)
+    value = sum(values[:period]) / period
+    for item in values[period:]:
+        value = alpha * item + (1.0 - alpha) * value
+    return value
+
+
+def rsi_wilder(values, period=14):
+    if len(values) < period + 1:
+        return None
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
+    gains = [max(change, 0.0) for change in changes]
+    losses = [max(-change, 0.0) for change in changes]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss <= 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def fetch_timeframe_context(ex, symbol, live_price):
+    """Use 15m as minimum entry structure and 1h as trend context.
+
+    The latest 15m candle is intentionally treated as developing: live price
+    can qualify before its close. Closed candles establish the EMA/RSI baseline.
+    """
+    now = now_ts()
+    cached = timeframe_cache.get(symbol, {})
+    cached_15 = cached.get("15m")
+    cached_1h = cached.get("1h")
+    need_15 = not cached_15 or now - cached_15.get("time", 0) >= TIMEFRAME_15M_CACHE_SECONDS
+    need_1h = not cached_1h or now - cached_1h.get("time", 0) >= TIMEFRAME_1H_CACHE_SECONDS
+
+    try:
+        if need_15:
+            rows = ex.fetch_ohlcv(symbol, timeframe="15m", limit=65)
+            closes = [safe_float(row[4]) for row in (rows or []) if len(row) >= 6]
+            closes = [v for v in closes if valid_num(v)]
+            if len(closes) < 52:
+                raise ValueError("not enough 15m candle history")
+            # Last candle is usually still forming. Use completed closes for EMA,
+            # and append live price to calculate a provisional RSI reading.
+            completed = closes[:-1]
+            e20 = ema(completed, 20)
+            e50 = ema(completed, 50)
+            previous_rsi = rsi_wilder(completed, 14)
+            live_series = completed + [live_price]
+            live_rsi = rsi_wilder(live_series, 14)
+            cached_15 = {
+                "time": now, "ema20": e20, "ema50": e50,
+                "previous_rsi": previous_rsi,
+                "completed_closes": completed,
+                "last_closed": completed[-1],
+            }
+            timeframe_cache.setdefault(symbol, {})["15m"] = cached_15
+
+        if need_1h:
+            rows = ex.fetch_ohlcv(symbol, timeframe="1h", limit=65)
+            closes = [safe_float(row[4]) for row in (rows or []) if len(row) >= 6]
+            closes = [v for v in closes if valid_num(v)]
+            if len(closes) < 52:
+                raise ValueError("not enough 1h candle history")
+            completed = closes[:-1]
+            e20 = ema(completed, 20)
+            e50 = ema(completed, 50)
+            # EMA20 direction over three completed hourly observations.
+            e20_prior = ema(completed[:-3], 20) if len(completed) > 53 else None
+            rising = bool(e20 is not None and e20_prior is not None and e20 > e20_prior)
+            cached_1h = {
+                "time": now, "ema20": e20, "ema50": e50,
+                "ema20_rising": rising, "last_closed": completed[-1],
+            }
+            timeframe_cache.setdefault(symbol, {})["1h"] = cached_1h
+
+        c15 = cached_15 or {}
+        c1h = cached_1h or {}
+        e15_20, e15_50 = c15.get("ema20"), c15.get("ema50")
+        rsi_prev = c15.get("previous_rsi")
+        # Recalculate provisional 15m RSI with the latest live price on every
+        # scan, even while the OHLCV baseline remains cached to reduce API load.
+        completed_15m = c15.get("completed_closes") or []
+        rsi_now = rsi_wilder(completed_15m + [live_price], 14) if completed_15m else None
+        e1h_20, e1h_50 = c1h.get("ema20"), c1h.get("ema50")
+        if not all(valid_num(v) for v in (e15_20, e15_50, rsi_now, rsi_prev, e1h_20, e1h_50)):
+            return None, "15m/1h indicator history incomplete"
+
+        fifteen_ok = live_price > e15_20 and (rsi_now >= 45.0 and rsi_now > rsi_prev)
+        hourly_ok = live_price > e1h_50 and (e1h_20 >= e1h_50 or c1h.get("ema20_rising", False))
+        context = {
+            "15m_ema20": e15_20, "15m_ema50": e15_50,
+            "15m_rsi_live": rsi_now, "15m_rsi_previous": rsi_prev,
+            "1h_ema20": e1h_20, "1h_ema50": e1h_50,
+            "1h_ema20_rising": bool(c1h.get("ema20_rising", False)),
+            "15m_signal": "PROVISIONAL - developing candle" if fifteen_ok else "NOT CONFIRMED",
+            "15m_candle_mode": "developing; not yet closed",
+            "1h_trend": "BULLISH/IMPROVING" if hourly_ok else "NOT CONFIRMED",
+        }
+        if not fifteen_ok:
+            return context, "15m setup not improving yet"
+        if not hourly_ok:
+            return context, "1h trend filter not bullish or improving"
+        return context, "15m developing setup + 1h trend passed"
+    except Exception as exc:
+        # Do not silently pass a candidate when required candle data is unavailable.
+        timeframe_cache.setdefault(symbol, {})["error_time"] = now
+        timeframe_cache[symbol]["error"] = str(exc)
+        return None, f"timeframe data unavailable: {exc}"
+
+
 def entry_eligible(metrics):
     if not metrics:
-        return False, "waiting for 2-minute history and 20-second impulse"
+        return False, "waiting for live price history and early impulse"
     if metrics["spread_pct"] > MAX_SPREAD_PCT:
         return False, "spread too wide"
     if MIN_24H_QUOTE_VOLUME_USDT > 0 and metrics["quote_volume_usdt"] < MIN_24H_QUOTE_VOLUME_USDT:
@@ -852,7 +973,23 @@ def scanner_loop():
                         candidates.append(metrics)
 
             candidates.sort(key=lambda item: item["score"], reverse=True)
-            ranked = candidates[:MAX_CANDIDATES_PER_CYCLE]
+            preliminary = candidates[:MAX_CANDIDATES_PER_CYCLE]
+            ranked = []
+            checked = 0
+            for candidate in preliminary:
+                if checked >= MAX_TIMEFRAME_CHECKS_PER_CYCLE:
+                    break
+                context, context_reason = fetch_timeframe_context(
+                    scanner_exchange, candidate["symbol"], candidate["last"]
+                )
+                checked += 1
+                if context and context_reason == "15m developing setup + 1h trend passed":
+                    candidate.update(context)
+                    candidate["timeframe_status"] = "15m PROVISIONAL / 1h CONFIRMED"
+                    ranked.append(candidate)
+                else:
+                    log.debug("Timeframe filter rejected %s: %s", candidate["symbol"], context_reason)
+
             with state_lock:
                 latest_ranked = ranked[:20]
                 last_scan_time = utc_text()
@@ -896,7 +1033,12 @@ def scanner_loop():
                     f"Allocation: {position['entry_cost_usdt']:.5f} USDT\n"
                     f"Entry average: {position['entry_avg_price']:.10g}\n"
                     f"Momentum score: {candidate['score']:.1f}/100\n"
-                    f"20s / 60s momentum: {candidate['return_20s_pct']:+.3f}% / "
+                    f"Entry timeframe: 15m developing candle (provisional)\n"
+                    f"1h trend: {candidate['1h_trend']}\n"
+                    f"15m RSI: {candidate['15m_rsi_live']:.1f} (previous {candidate['15m_rsi_previous']:.1f})\n"
+                    f"15m EMA20/EMA50: {candidate['15m_ema20']:.10g} / {candidate['15m_ema50']:.10g}\n"
+                    f"1h EMA20/EMA50: {candidate['1h_ema20']:.10g} / {candidate['1h_ema50']:.10g}\n"
+                    f"Live 20s / 60s trigger: {candidate['return_20s_pct']:+.3f}% / "
                     f"{candidate['return_60s_pct']:+.3f}%\n"
                     f"Acceleration vs prior 40s: {candidate['acceleration_pct']:+.3f}%\n"
                     f"Pullback from 60s high: {candidate['pullback_from_60s_high_pct']:+.3f}%\n"
@@ -948,10 +1090,11 @@ def initialize():
         SCAN_INTERVAL_SECONDS, MAX_OPEN_POSITIONS, POSITION_BUDGET_USDT, PAPER_CAPITAL_USDT
     )
     log.info(
-        "ENTRY: early 20s impulse>=%.2f%% | acceleration>=%.2f%% | 60s context>=%.2f%% | "
-        "max 20s/60s rise=%.2f%%/%.2f%% | pullback<=%.2f%% | book>=%.2f",
+        "ENTRY: 15m developing-candle setup + 1h bullish/improving trend; "
+        "live pre-screen every %ss; max timeframe checks/cycle=%s; "
+        "20s impulse>=%.2f%%; acceleration>=%.2f%%; 60s context>=%.2f%%; book>=%.2f",
+        SCAN_INTERVAL_SECONDS, MAX_TIMEFRAME_CHECKS_PER_CYCLE,
         MIN_20S_MOMENTUM_PCT, MIN_ACCELERATION_PCT, MIN_60S_CONTEXT_PCT,
-        MAX_20S_RISE_PCT, MAX_60S_RISE_PCT, MAX_PULLBACK_FROM_60S_HIGH_PCT,
         MIN_ORDERBOOK_IMBALANCE
     )
     log.info(
@@ -1029,6 +1172,10 @@ def status():
             "max_open_positions": MAX_OPEN_POSITIONS,
             "position_budget_usdt": POSITION_BUDGET_USDT,
             "entry_momentum_windows_seconds": [20, 60],
+            "minimum_entry_timeframe": "15m",
+            "trend_confirmation_timeframe": "1h",
+            "entry_candle_mode": "developing_15m_provisional",
+            "timeframe_checks_per_cycle": MAX_TIMEFRAME_CHECKS_PER_CYCLE,
             "minimum_20s_momentum_pct": MIN_20S_MOMENTUM_PCT,
             "minimum_acceleration_pct": MIN_ACCELERATION_PCT,
             "minimum_60s_context_pct": MIN_60S_CONTEXT_PCT,
