@@ -29,11 +29,10 @@ from flask import Flask, jsonify
 # - Developing 15m candles can qualify before candle close; signals are labelled provisional
 # - 1m/2m readings remain available for position-exit monitoring only
 # - Fast preliminary screening narrows the universe before rate-limited OHLCV checks
-# - 2-minute minimum hold for all NORMAL exits
-# - Momentum exit requires 3 consecutive confirmed weak scan cycles
-# - Immediate exit only for catastrophic loss; ordinary stop-loss is armed
-#   after 60 seconds and requires repeated confirmation
-# - Dynamic estimated hold of 10-20 minutes; hard maximum 30 minutes
+# - Profitable exits are allowed at any time when the net take-profit is reached.
+# - Losing positions are never closed by ordinary stop-loss or momentum rules.
+# - At 15 and 30 minutes, a losing position is reviewed and remains open.
+# - Hard maximum holding time is 60 minutes; any remaining position closes then.
 # - TP, SL and trailing protection calculated net of fees
 # - Strict full-depth liquidation simulation; partial fills are never treated
 #   as if the entire position had been closed
@@ -76,23 +75,20 @@ TIMEFRAME_1H_CACHE_SECONDS = max(60, int(os.getenv("MATU_1H_CACHE_SECONDS", "300
 
 # Risk/exit settings. P/L values are NET estimates after both-side fees.
 TAKE_PROFIT_NET_PCT = float(os.getenv("TAKE_PROFIT_NET_PCT", "0.80"))
-STOP_LOSS_NET_PCT = float(os.getenv("STOP_LOSS_NET_PCT", "1.00"))
-# Catastrophic loss guard remains active immediately, even in the first minute.
-# The ordinary stop-loss is armed after 60 seconds and requires repeated checks.
-CATASTROPHIC_LOSS_NET_PCT = float(os.getenv("CATASTROPHIC_LOSS_NET_PCT", "3.00"))
-STOP_LOSS_ARM_SECONDS = max(0, int(os.getenv("STOP_LOSS_ARM_SECONDS", "60")))
-STOP_LOSS_CONFIRMATION_CHECKS = max(1, int(os.getenv("STOP_LOSS_CONFIRMATION_CHECKS", "2")))
+# Paper-test exit policy: no loss-based exits before the 60-minute hard limit.
+# Profit target/trailing-profit exits remain available at any time.
 TRAIL_ACTIVATION_NET_PCT = float(os.getenv("TRAIL_ACTIVATION_NET_PCT", "0.55"))
 TRAIL_GIVEBACK_PCT = float(os.getenv("TRAIL_GIVEBACK_PCT", "0.40"))
 
-MIN_NORMAL_HOLD_SECONDS = max(120, int(os.getenv("MIN_NORMAL_HOLD_SECONDS", "120")))
+MIN_NORMAL_HOLD_SECONDS = 15 * 60
+CHECKPOINT_30_MINUTES = 30 * 60
 MOMENTUM_CONFIRMATION_CYCLES = max(2, int(os.getenv("MOMENTUM_CONFIRMATION_CYCLES", "3")))
 MOMENTUM_SCORE_DROP = float(os.getenv("MOMENTUM_SCORE_DROP", "12"))
 MOMENTUM_WEAK_1M_PCT = float(os.getenv("MOMENTUM_WEAK_1M_PCT", "-0.10"))
 MOMENTUM_WEAK_2M_PCT = float(os.getenv("MOMENTUM_WEAK_2M_PCT", "-0.05"))
 SEVERE_REVERSAL_1M_PCT = float(os.getenv("SEVERE_REVERSAL_1M_PCT", "-1.20"))
 SEVERE_REVERSAL_2M_PCT = float(os.getenv("SEVERE_REVERSAL_2M_PCT", "-1.00"))
-MAX_HOLDING_MINUTES = max(10, int(os.getenv("MAX_HOLDING_MINUTES", "30")))
+MAX_HOLDING_MINUTES = 60
 
 ENTRY_COOLDOWN_SECONDS = int(os.getenv("ENTRY_COOLDOWN_SECONDS", "180"))
 FEE_CACHE_SECONDS = int(os.getenv("FEE_CACHE_SECONDS", "3600"))
@@ -868,57 +864,47 @@ def position_manager_loop():
                         current["highest_net_pct"] = max(current.get("highest_net_pct", -999.0), mark["pnl_pct"])
                         current["lowest_net_pct"] = min(current.get("lowest_net_pct", 999.0), mark["pnl_pct"])
                         current["last_checked_at"] = utc_text()
-                        age_seconds = now_ts() - current["opened_at"]
+                        age_seconds = max(0.0, now_ts() - current["opened_at"])
                         age_minutes = age_seconds / 60.0
                         highest = current["highest_net_pct"]
-                        weak_cycles = current.get("momentum_weak_cycles", 0)
-                        severe_cycles = current.get("severe_reversal_cycles", 0)
-                        latest = current.get("latest_momentum") or {}
-                        if age_seconds >= STOP_LOSS_ARM_SECONDS and mark["pnl_pct"] <= -STOP_LOSS_NET_PCT:
-                            current["stop_loss_confirm_cycles"] = current.get("stop_loss_confirm_cycles", 0) + 1
-                        else:
-                            current["stop_loss_confirm_cycles"] = 0
-                        stop_loss_cycles = current.get("stop_loss_confirm_cycles", 0)
+                        review_15_due = age_seconds >= MIN_NORMAL_HOLD_SECONDS and not current.get("review_15_done")
+                        review_30_due = age_seconds >= CHECKPOINT_30_MINUTES and not current.get("review_30_done")
+                        if review_15_due:
+                            current["review_15_done"] = True
+                        if review_30_due:
+                            current["review_30_done"] = True
+
                     total_unrealized += mark["pnl_usdt"]
 
+                    if review_15_due or review_30_due:
+                        checkpoint = "15-minute" if review_15_due else "30-minute"
+                        log.info(
+                            "HOLD REVIEW %s | %s checkpoint | net P/L=%+.5f USDT (%+.3f%%) | %s",
+                            symbol, checkpoint, mark["pnl_usdt"], mark["pnl_pct"],
+                            "profitable" if mark["pnl_pct"] > 0 else "still losing/breakeven; continue holding"
+                        )
+
                     reason = None
-                    # Only a genuinely catastrophic net loss can force an immediate
-                    # exit inside the first minute. This guard is never disabled.
-                    if mark["pnl_pct"] <= -CATASTROPHIC_LOSS_NET_PCT:
-                        reason = "catastrophic net loss protection"
-                    # A normal stop-loss is armed after 60 seconds and needs repeated
-                    # readings, preventing one 3-10 second fluctuation from deciding.
+                    # A net take-profit can close a paper position at any time,
+                    # including before the compulsory 15-minute loss hold.
+                    if mark["pnl_pct"] >= TAKE_PROFIT_NET_PCT:
+                        reason = "net take-profit reached (profit exit allowed at any time)"
+                    # Trailing protection is a profit-only exit. It may not turn a
+                    # losing position into an early close during this test.
                     elif (
-                        age_seconds >= STOP_LOSS_ARM_SECONDS
-                        and stop_loss_cycles >= STOP_LOSS_CONFIRMATION_CHECKS
-                    ):
-                        reason = "confirmed net stop-loss reached"
-                    # Severe reversal also needs a sustained 1m/2m reversal and an
-                    # adverse P/L reading; it is not triggered by one stale reading.
-                    elif (
-                        age_seconds >= STOP_LOSS_ARM_SECONDS
-                        and severe_cycles >= 2
-                        and mark["pnl_pct"] <= -1.50
-                    ):
-                        reason = "confirmed severe momentum reversal"
-                    # All ordinary profit exits respect the full 2-minute minimum.
-                    elif age_seconds >= MIN_NORMAL_HOLD_SECONDS and mark["pnl_pct"] >= TAKE_PROFIT_NET_PCT:
-                        reason = "net take-profit reached"
-                    elif (
-                        age_seconds >= MIN_NORMAL_HOLD_SECONDS
+                        mark["pnl_pct"] > 0
                         and highest >= TRAIL_ACTIVATION_NET_PCT
                         and highest - mark["pnl_pct"] >= TRAIL_GIVEBACK_PCT
                     ):
-                        reason = "trailing protection"
-                    # Ordinary momentum exits need minimum hold AND 3 consecutive
-                    # scanner cycles confirming weakness; no stale score is used.
-                    elif (
-                        age_seconds >= MIN_NORMAL_HOLD_SECONDS
-                        and weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES
-                    ):
-                        reason = "confirmed momentum deterioration"
-                    elif age_minutes >= MAX_HOLDING_MINUTES:
-                        reason = "maximum holding time reached"
+                        reason = "trailing profit protection"
+                    # At/after 15 minutes, close a profitable position. If it is
+                    # losing, retain it and reassess at 30 minutes and then 60.
+                    elif age_seconds >= MIN_NORMAL_HOLD_SECONDS and mark["pnl_pct"] > 0:
+                        reason = "15-minute review: position is profitable"
+                    # Final test boundary: close any position still open at 60 min,
+                    # recording the actual positive or negative paper result.
+                    if age_seconds >= MAX_HOLDING_MINUTES * 60:
+                        reason = "60-minute maximum holding time reached"
 
                     if reason:
                         close_position(symbol, mark, reason)
@@ -1047,7 +1033,7 @@ def scanner_loop():
                     f"Order-book bid/ask support: {position['book_imbalance_at_entry']:.2f}\n"
                     f"Estimated holding window: {position['estimated_holding_minutes']} min "
                     f"(display estimate; max {MAX_HOLDING_MINUTES} min)\n"
-                    f"Minimum normal hold: {MIN_NORMAL_HOLD_SECONDS/60:.1f} min\n"
+                    f"Loss holding rule: minimum 15 min; reviews at 15/30 min; max 60 min\n"
                     f"Entry fee: {position['entry_fee_rate']*100:.4f}% ({position['fee_source']})\n"
                     f"Paper balance: {account['current_balance_usdt']:.5f} USDT\n"
                     f"Available: {account['available_usdt']:.5f} USDT\n"
@@ -1098,12 +1084,9 @@ def initialize():
         MIN_ORDERBOOK_IMBALANCE
     )
     log.info(
-        "EXIT: normal min hold=%ss | ordinary SL armed=%ss with %s confirmations | "
-        "catastrophic guard=-%.2f%% immediate | momentum confirmations=%s | "
-        "hard max=%sm | TP=%.2f%% | SL=%.2f%% | trail activation=%.2f%%",
-        MIN_NORMAL_HOLD_SECONDS, STOP_LOSS_ARM_SECONDS, STOP_LOSS_CONFIRMATION_CHECKS,
-        CATASTROPHIC_LOSS_NET_PCT, MOMENTUM_CONFIRMATION_CYCLES, MAX_HOLDING_MINUTES,
-        TAKE_PROFIT_NET_PCT, STOP_LOSS_NET_PCT, TRAIL_ACTIVATION_NET_PCT
+        "EXIT: profit exits allowed any time | losing positions held through 15m and 30m reviews | "
+        "no ordinary/catastrophic loss exit | hard max=60m | TP=%.2f%% | trail activation=%.2f%%",
+        TAKE_PROFIT_NET_PCT, TRAIL_ACTIVATION_NET_PCT
     )
     log.info("No order placement, transfer or withdrawal methods are called.")
 
