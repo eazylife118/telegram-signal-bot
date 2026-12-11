@@ -21,18 +21,18 @@ from flask import Flask, jsonify
 # - Scans all eligible active Bitget Spot markets (all quote assets)
 # - Scans continuously every 5 seconds, even with open positions
 # - Separate position manager checks positions independently
-# - Maximum 2 simultaneous paper positions, $5 target each
-# - $20 virtual account with balance, free funds, unrealized P/L,
-#   realized P/L, equity and percentage return
+# - Maximum 4 simultaneous paper positions, $5 target each
+# - $25 virtual account: up to $20 allocated and $5 kept in reserve
+# - Account reports balance, free funds, unrealized P/L, realized P/L and equity
 # - Scans every 5 seconds using live ticker/order-book data
 # - 15m is the minimum entry timeframe; 1h supplies broader trend context
 # - Developing 15m candles can qualify before candle close; signals are labelled provisional
 # - 1m/2m readings remain available for position-exit monitoring only
 # - Fast preliminary screening narrows the universe before rate-limited OHLCV checks
-# - Profitable exits are allowed at any time when the net take-profit is reached.
-# - Losing positions are never closed by ordinary stop-loss or momentum rules.
-# - At 15 and 30 minutes, a losing position is reviewed and remains open.
-# - Hard maximum holding time is 60 minutes; any remaining position closes then.
+# - No compulsory minimum holding time: exits follow live price/momentum conditions.
+# - Strong winners can run; trailing protection tightens as peak profit grows.
+# - Weak/reversing losers exit after confirmation; hard stop always overrides.
+# - Maximum holding time is a safety cap, never a minimum wait.
 # - TP, SL and trailing protection calculated net of fees
 # - Strict full-depth liquidation simulation; partial fills are never treated
 #   as if the entire position had been closed
@@ -46,11 +46,11 @@ APP_NAME = "MATU"
 PAPER_MODE = True
 
 SCAN_INTERVAL_SECONDS = max(5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5")))
-POSITION_CHECK_SECONDS = max(2, int(os.getenv("POSITION_CHECK_SECONDS", "3")))
+POSITION_CHECK_SECONDS = max(5, int(os.getenv("POSITION_CHECK_SECONDS", "5")))
 
-PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "20"))
+PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "25"))
 POSITION_BUDGET_USDT = float(os.getenv("POSITION_BUDGET_USDT", "5"))
-MAX_OPEN_POSITIONS = max(1, int(os.getenv("MAX_OPEN_POSITIONS", "2")))
+MAX_OPEN_POSITIONS = max(1, int(os.getenv("MAX_OPEN_POSITIONS", "4")))
 
 MAX_CANDIDATES_PER_CYCLE = max(5, int(os.getenv("MAX_CANDIDATES_PER_CYCLE", "40")))
 ORDER_BOOK_LIMIT = max(10, int(os.getenv("ORDER_BOOK_LIMIT", "20")))
@@ -74,21 +74,21 @@ TIMEFRAME_15M_CACHE_SECONDS = max(30, int(os.getenv("MATU_15M_CACHE_SECONDS", "6
 TIMEFRAME_1H_CACHE_SECONDS = max(60, int(os.getenv("MATU_1H_CACHE_SECONDS", "300")))
 
 # Risk/exit settings. P/L values are NET estimates after both-side fees.
-TAKE_PROFIT_NET_PCT = float(os.getenv("TAKE_PROFIT_NET_PCT", "0.80"))
-# Paper-test exit policy: no loss-based exits before the 60-minute hard limit.
-# Profit target/trailing-profit exits remain available at any time.
+# Dynamic net exit policy. All P/L thresholds include estimated entry and exit fees.
+# The hard stop is an unconditional safety exit; ordinary loss exits require
+# confirmed deterioration so a single noisy 5-second tick does not force a close.
+HARD_STOP_NET_PCT = float(os.getenv("HARD_STOP_NET_PCT", "-3.00"))
 TRAIL_ACTIVATION_NET_PCT = float(os.getenv("TRAIL_ACTIVATION_NET_PCT", "0.55"))
 TRAIL_GIVEBACK_PCT = float(os.getenv("TRAIL_GIVEBACK_PCT", "0.40"))
-
-MIN_NORMAL_HOLD_SECONDS = 15 * 60
-CHECKPOINT_30_MINUTES = 30 * 60
+TRAIL_GIVEBACK_1PCT = float(os.getenv("TRAIL_GIVEBACK_1PCT", "0.35"))
+TRAIL_GIVEBACK_2PCT = float(os.getenv("TRAIL_GIVEBACK_2PCT", "0.55"))
 MOMENTUM_CONFIRMATION_CYCLES = max(2, int(os.getenv("MOMENTUM_CONFIRMATION_CYCLES", "3")))
 MOMENTUM_SCORE_DROP = float(os.getenv("MOMENTUM_SCORE_DROP", "12"))
-MOMENTUM_WEAK_1M_PCT = float(os.getenv("MOMENTUM_WEAK_1M_PCT", "-0.10"))
-MOMENTUM_WEAK_2M_PCT = float(os.getenv("MOMENTUM_WEAK_2M_PCT", "-0.05"))
-SEVERE_REVERSAL_1M_PCT = float(os.getenv("SEVERE_REVERSAL_1M_PCT", "-1.20"))
-SEVERE_REVERSAL_2M_PCT = float(os.getenv("SEVERE_REVERSAL_2M_PCT", "-1.00"))
-MAX_HOLDING_MINUTES = 60
+MOMENTUM_WEAK_20S_PCT = float(os.getenv("MOMENTUM_WEAK_20S_PCT", "0.00"))
+MOMENTUM_WEAK_60S_PCT = float(os.getenv("MOMENTUM_WEAK_60S_PCT", "-0.05"))
+SEVERE_REVERSAL_20S_PCT = float(os.getenv("SEVERE_REVERSAL_20S_PCT", "-0.50"))
+SEVERE_REVERSAL_60S_PCT = float(os.getenv("SEVERE_REVERSAL_60S_PCT", "-0.80"))
+MAX_HOLDING_MINUTES = max(1, int(os.getenv("MAX_HOLDING_MINUTES", "60")))
 
 ENTRY_COOLDOWN_SECONDS = int(os.getenv("ENTRY_COOLDOWN_SECONDS", "180"))
 FEE_CACHE_SECONDS = int(os.getenv("FEE_CACHE_SECONDS", "3600"))
@@ -806,7 +806,7 @@ def close_position(symbol, mark, reason):
 
 
 def update_position_momentum(symbol, metrics):
-    """Update open-position momentum and count consecutive weak/reversal scans."""
+    """Track 20s/60s impulse health for open-position exit decisions."""
     if not metrics:
         return
     with state_lock:
@@ -816,20 +816,24 @@ def update_position_momentum(symbol, metrics):
         position["last_momentum_score"] = metrics["score"]
         position["latest_momentum"] = {
             "score": metrics["score"],
+            "return_20s_pct": metrics["return_20s_pct"],
+            "return_60s_pct": metrics["return_60s_pct"],
+            "acceleration_pct": metrics["acceleration_pct"],
             "return_1m_pct": metrics["return_1m_pct"],
             "return_2m_pct": metrics["return_2m_pct"],
         }
         weak = (
-            metrics["score"] <= position["best_score_at_entry"] - MOMENTUM_SCORE_DROP
-            and metrics["return_1m_pct"] <= MOMENTUM_WEAK_1M_PCT
-            and metrics["return_2m_pct"] <= MOMENTUM_WEAK_2M_PCT
+            metrics["score"] <= position.get("best_score_at_entry", metrics["score"]) - MOMENTUM_SCORE_DROP
+            and metrics["return_20s_pct"] <= MOMENTUM_WEAK_20S_PCT
+            and metrics["return_60s_pct"] <= MOMENTUM_WEAK_60S_PCT
+            and metrics["acceleration_pct"] <= 0
         )
         position["momentum_weak_cycles"] = (
             position.get("momentum_weak_cycles", 0) + 1 if weak else 0
         )
         severe = (
-            metrics["return_1m_pct"] <= SEVERE_REVERSAL_1M_PCT
-            and metrics["return_2m_pct"] <= SEVERE_REVERSAL_2M_PCT
+            metrics["return_20s_pct"] <= SEVERE_REVERSAL_20S_PCT
+            and metrics["return_60s_pct"] <= SEVERE_REVERSAL_60S_PCT
         )
         position["severe_reversal_cycles"] = (
             position.get("severe_reversal_cycles", 0) + 1 if severe else 0
@@ -837,6 +841,7 @@ def update_position_momentum(symbol, metrics):
 
 
 def position_manager_loop():
+    """Continuously mark positions and exit on risk/profit/momentum conditions."""
     while True:
         try:
             with state_lock:
@@ -847,7 +852,7 @@ def position_manager_loop():
                 except Exception as exc:
                     log.warning("Position ticker refresh failed: %s", exc)
                     tickers = {}
-                total_unrealized = 0.0
+
                 for symbol, position in snapshot:
                     mark, error = mark_position(manager_exchange, position, tickers)
                     if not mark:
@@ -865,55 +870,45 @@ def position_manager_loop():
                         current["lowest_net_pct"] = min(current.get("lowest_net_pct", 999.0), mark["pnl_pct"])
                         current["last_checked_at"] = utc_text()
                         age_seconds = max(0.0, now_ts() - current["opened_at"])
-                        age_minutes = age_seconds / 60.0
                         highest = current["highest_net_pct"]
-                        review_15_due = age_seconds >= MIN_NORMAL_HOLD_SECONDS and not current.get("review_15_done")
-                        review_30_due = age_seconds >= CHECKPOINT_30_MINUTES and not current.get("review_30_done")
-                        if review_15_due:
-                            current["review_15_done"] = True
-                        if review_30_due:
-                            current["review_30_done"] = True
-
-                    total_unrealized += mark["pnl_usdt"]
-
-                    if review_15_due or review_30_due:
-                        checkpoint = "15-minute" if review_15_due else "30-minute"
-                        log.info(
-                            "HOLD REVIEW %s | %s checkpoint | net P/L=%+.5f USDT (%+.3f%%) | %s",
-                            symbol, checkpoint, mark["pnl_usdt"], mark["pnl_pct"],
-                            "profitable" if mark["pnl_pct"] > 0 else "still losing/breakeven; continue holding"
-                        )
+                        momentum = current.get("latest_momentum") or {}
+                        weak_cycles = current.get("momentum_weak_cycles", 0)
+                        severe_cycles = current.get("severe_reversal_cycles", 0)
 
                     reason = None
-                    # A net take-profit can close a paper position at any time,
-                    # including before the compulsory 15-minute loss hold.
-                    if mark["pnl_pct"] >= TAKE_PROFIT_NET_PCT:
-                        reason = "net take-profit reached (profit exit allowed at any time)"
-                    # Trailing protection is a profit-only exit. It may not turn a
-                    # losing position into an early close during this test.
-                    elif (
-                        mark["pnl_pct"] > 0
-                        and highest >= TRAIL_ACTIVATION_NET_PCT
-                        and highest - mark["pnl_pct"] >= TRAIL_GIVEBACK_PCT
-                    ):
-                        reason = "trailing profit protection"
-                    # At/after 15 minutes, close a profitable position. If it is
-                    # losing, retain it and reassess at 30 minutes and then 60.
-                    elif age_seconds >= MIN_NORMAL_HOLD_SECONDS and mark["pnl_pct"] > 0:
-                        reason = "15-minute review: position is profitable"
-                    # Final test boundary: close any position still open at 60 min,
-                    # recording the actual positive or negative paper result.
-                    if age_seconds >= MAX_HOLDING_MINUTES * 60:
-                        reason = "60-minute maximum holding time reached"
+                    # 1) Absolute hard stop always wins, regardless of momentum or age.
+                    if mark["pnl_pct"] <= HARD_STOP_NET_PCT:
+                        reason = f"hard net stop-loss reached ({HARD_STOP_NET_PCT:.2f}%)"
+
+                    # 2) Profit protection: no fixed take-profit that cuts a strong runner.
+                    # The giveback allowance tightens in the first profit band, then
+                    # allows a little more room for larger trends while preserving gains.
+                    elif highest >= TRAIL_ACTIVATION_NET_PCT:
+                        if highest >= 2.0:
+                            giveback = TRAIL_GIVEBACK_2PCT
+                        elif highest >= 1.0:
+                            giveback = TRAIL_GIVEBACK_1PCT
+                        else:
+                            giveback = TRAIL_GIVEBACK_PCT
+                        if mark["pnl_pct"] > 0 and highest - mark["pnl_pct"] >= giveback:
+                            reason = f"dynamic trailing profit protection (peak {highest:.3f}%, giveback {giveback:.2f}%)"
+
+                    # 3) Exit a losing trade only after repeated momentum deterioration.
+                    # A recovering/valid setup is allowed time to recover, but never
+                    # beyond the hard stop or maximum safety duration.
+                    if reason is None and mark["pnl_pct"] < 0:
+                        if severe_cycles >= 2:
+                            reason = "confirmed strong downward momentum reversal"
+                        elif weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES:
+                            reason = "confirmed loss of buying momentum while position is losing"
+
+                    # 4) Maximum duration is a safety cap only, never a minimum hold.
+                    if reason is None and age_seconds >= MAX_HOLDING_MINUTES * 60:
+                        reason = f"maximum safety holding time reached ({MAX_HOLDING_MINUTES} min)"
 
                     if reason:
                         close_position(symbol, mark, reason)
 
-                # Keep a current equity snapshot in logs at a modest frequency.
-                with state_lock:
-                    still_open = bool(positions)
-                if still_open:
-                    log.debug("Paper account snapshot: %s", account_snapshot(total_unrealized))
                 persist_state()
 
         except Exception:
@@ -1033,7 +1028,7 @@ def scanner_loop():
                     f"Order-book bid/ask support: {position['book_imbalance_at_entry']:.2f}\n"
                     f"Estimated holding window: {position['estimated_holding_minutes']} min "
                     f"(display estimate; max {MAX_HOLDING_MINUTES} min)\n"
-                    f"Loss holding rule: minimum 15 min; reviews at 15/30 min; max 60 min\n"
+                    f"Exit policy: no minimum hold; momentum-based exits + hard stop\n"
                     f"Entry fee: {position['entry_fee_rate']*100:.4f}% ({position['fee_source']})\n"
                     f"Paper balance: {account['current_balance_usdt']:.5f} USDT\n"
                     f"Available: {account['available_usdt']:.5f} USDT\n"
@@ -1084,9 +1079,10 @@ def initialize():
         MIN_ORDERBOOK_IMBALANCE
     )
     log.info(
-        "EXIT: profit exits allowed any time | losing positions held through 15m and 30m reviews | "
-        "no ordinary/catastrophic loss exit | hard max=60m | TP=%.2f%% | trail activation=%.2f%%",
-        TAKE_PROFIT_NET_PCT, TRAIL_ACTIVATION_NET_PCT
+        "EXIT: no minimum hold | hard stop=%.2f%% | confirmed momentum-loss exit after %s scans | "
+        "dynamic trailing activation=%.2f%% | max safety hold=%sm",
+        HARD_STOP_NET_PCT, MOMENTUM_CONFIRMATION_CYCLES,
+        TRAIL_ACTIVATION_NET_PCT, MAX_HOLDING_MINUTES
     )
     log.info("No order placement, transfer or withdrawal methods are called.")
 
@@ -1156,6 +1152,11 @@ def status():
             "position_budget_usdt": POSITION_BUDGET_USDT,
             "entry_momentum_windows_seconds": [20, 60],
             "minimum_entry_timeframe": "15m",
+            "minimum_holding_time_seconds": 0,
+            "hard_stop_net_pct": HARD_STOP_NET_PCT,
+            "trail_activation_net_pct": TRAIL_ACTIVATION_NET_PCT,
+            "momentum_confirmation_cycles": MOMENTUM_CONFIRMATION_CYCLES,
+            "maximum_holding_minutes_safety_cap": MAX_HOLDING_MINUTES,
             "trend_confirmation_timeframe": "1h",
             "entry_candle_mode": "developing_15m_provisional",
             "timeframe_checks_per_cycle": MAX_TIMEFRAME_CHECKS_PER_CYCLE,
