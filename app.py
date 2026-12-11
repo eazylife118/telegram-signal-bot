@@ -30,8 +30,10 @@ from flask import Flask, jsonify
 # - 1m/2m readings remain available for position-exit monitoring only
 # - Fast preliminary screening narrows the universe before rate-limited OHLCV checks
 # - No compulsory minimum holding time: exits follow live price/momentum conditions.
-# - Strong winners can run; trailing protection tightens as peak profit grows.
-# - Weak/reversing losers exit after confirmation; hard stop always overrides.
+# - Every new net-profit high is recorded; tiny giveback adapts to growth health.
+# - Weak/reversing losers exit after repeated multi-factor confirmation; hard stop overrides.
+# - Position health includes 20s/60s/1m momentum, order-book depth, trade flow,
+#   spread, slippage, 15m/1h structure, support and relative 15m volume.
 # - Maximum holding time is a safety cap, never a minimum wait.
 # - TP, SL and trailing protection calculated net of fees
 # - Strict full-depth liquidation simulation; partial fills are never treated
@@ -46,11 +48,11 @@ APP_NAME = "MATU"
 PAPER_MODE = True
 
 SCAN_INTERVAL_SECONDS = max(5, int(os.getenv("SCAN_INTERVAL_SECONDS", "5")))
-POSITION_CHECK_SECONDS = max(5, int(os.getenv("POSITION_CHECK_SECONDS", "5")))
+POSITION_CHECK_SECONDS = 5  # Open positions are evaluated on a fixed 5-second cadence.
 
 PAPER_CAPITAL_USDT = float(os.getenv("PAPER_CAPITAL_USDT", "25"))
 POSITION_BUDGET_USDT = float(os.getenv("POSITION_BUDGET_USDT", "5"))
-MAX_OPEN_POSITIONS = max(1, int(os.getenv("MAX_OPEN_POSITIONS", "4")))
+MAX_OPEN_POSITIONS = min(4, max(1, int(os.getenv("MAX_OPEN_POSITIONS", "4"))))
 
 MAX_CANDIDATES_PER_CYCLE = max(5, int(os.getenv("MAX_CANDIDATES_PER_CYCLE", "40")))
 ORDER_BOOK_LIMIT = max(10, int(os.getenv("ORDER_BOOK_LIMIT", "20")))
@@ -78,16 +80,21 @@ TIMEFRAME_1H_CACHE_SECONDS = max(60, int(os.getenv("MATU_1H_CACHE_SECONDS", "300
 # The hard stop is an unconditional safety exit; ordinary loss exits require
 # confirmed deterioration so a single noisy 5-second tick does not force a close.
 HARD_STOP_NET_PCT = float(os.getenv("HARD_STOP_NET_PCT", "-3.00"))
-TRAIL_ACTIVATION_NET_PCT = float(os.getenv("TRAIL_ACTIVATION_NET_PCT", "0.55"))
-TRAIL_GIVEBACK_PCT = float(os.getenv("TRAIL_GIVEBACK_PCT", "0.40"))
-TRAIL_GIVEBACK_1PCT = float(os.getenv("TRAIL_GIVEBACK_1PCT", "0.35"))
-TRAIL_GIVEBACK_2PCT = float(os.getenv("TRAIL_GIVEBACK_2PCT", "0.55"))
+# Record every new net-profit high, including changes as small as 0.0001 USDT.
+# A tiny controlled pullback is tolerated so one noisy tick does not close a runner.
+PROFIT_LOCK_BASE_GIVEBACK_USDT = max(0.0001, float(os.getenv("PROFIT_LOCK_BASE_GIVEBACK_USDT", "0.0005")))
+PROFIT_LOCK_STRONG_GIVEBACK_USDT = max(PROFIT_LOCK_BASE_GIVEBACK_USDT, float(os.getenv("PROFIT_LOCK_STRONG_GIVEBACK_USDT", "0.0015")))
+PROFIT_LOCK_WEAK_GIVEBACK_USDT = max(0.0001, min(PROFIT_LOCK_BASE_GIVEBACK_USDT, float(os.getenv("PROFIT_LOCK_WEAK_GIVEBACK_USDT", "0.0002"))))
+PROFIT_LOCK_ACTIVATION_USDT = max(0.0, float(os.getenv("PROFIT_LOCK_ACTIVATION_USDT", "0.0001")))
 MOMENTUM_CONFIRMATION_CYCLES = max(2, int(os.getenv("MOMENTUM_CONFIRMATION_CYCLES", "3")))
 MOMENTUM_SCORE_DROP = float(os.getenv("MOMENTUM_SCORE_DROP", "12"))
 MOMENTUM_WEAK_20S_PCT = float(os.getenv("MOMENTUM_WEAK_20S_PCT", "0.00"))
 MOMENTUM_WEAK_60S_PCT = float(os.getenv("MOMENTUM_WEAK_60S_PCT", "-0.05"))
 SEVERE_REVERSAL_20S_PCT = float(os.getenv("SEVERE_REVERSAL_20S_PCT", "-0.50"))
 SEVERE_REVERSAL_60S_PCT = float(os.getenv("SEVERE_REVERSAL_60S_PCT", "-0.80"))
+WEAK_BID_IMBALANCE = float(os.getenv("WEAK_BID_IMBALANCE", "0.90"))
+SEVERE_BID_IMBALANCE = float(os.getenv("SEVERE_BID_IMBALANCE", "0.65"))
+MAX_POSITION_DATA_AGE_SECONDS = max(5.0, float(os.getenv("MAX_POSITION_DATA_AGE_SECONDS", "20")))
 MAX_HOLDING_MINUTES = max(1, int(os.getenv("MAX_HOLDING_MINUTES", "60")))
 
 ENTRY_COOLDOWN_SECONDS = int(os.getenv("ENTRY_COOLDOWN_SECONDS", "180"))
@@ -423,6 +430,7 @@ def fetch_timeframe_context(ex, symbol, live_price):
             rows = ex.fetch_ohlcv(symbol, timeframe="15m", limit=65)
             closes = [safe_float(row[4]) for row in (rows or []) if len(row) >= 6]
             closes = [v for v in closes if valid_num(v)]
+            volumes = [safe_float(row[5], 0.0) or 0.0 for row in (rows or []) if len(row) >= 6]
             if len(closes) < 52:
                 raise ValueError("not enough 15m candle history")
             # Last candle is usually still forming. Use completed closes for EMA,
@@ -437,6 +445,7 @@ def fetch_timeframe_context(ex, symbol, live_price):
                 "time": now, "ema20": e20, "ema50": e50,
                 "previous_rsi": previous_rsi,
                 "completed_closes": completed,
+                "completed_volumes": volumes[:-1] if len(volumes) >= len(closes) else [],
                 "last_closed": completed[-1],
             }
             timeframe_cache.setdefault(symbol, {})["15m"] = cached_15
@@ -673,7 +682,9 @@ def simulate_entry(ex, candidate, tickers):
             candidate["score"], candidate["return_1m_pct"],
             candidate["return_2m_pct"]),
         "highest_net_pct": -999.0, "lowest_net_pct": 999.0,
-        "last_net_pct": 0.0, "last_liquidation_usdt": 0.0,
+        "highest_net_pnl_usdt": -999.0, "protected_profit_floor_usdt": 0.0,
+        "last_net_pct": 0.0, "last_net_pnl_usdt": 0.0,
+        "last_liquidation_usdt": 0.0,
         "last_momentum_score": candidate["score"],
         "latest_momentum": {
             "score": candidate["score"],
@@ -696,17 +707,35 @@ def mark_position(ex, position, tickers):
         book = ex.fetch_order_book(symbol, limit=ORDER_BOOK_LIMIT)
     except Exception as exc:
         return None, f"order book error: {exc}"
+    book_ts = safe_float((book or {}).get("timestamp"))
+    book_age = max(0.0, now_ts() - book_ts / 1000.0) if book_ts else None
+    if book_age is not None and book_age > MAX_POSITION_DATA_AGE_SECONDS:
+        return None, f"order book is stale ({book_age:.1f}s)"
 
     fill = consume_bids(book, position["qty"])
     if not fill:
         return None, "insufficient bid depth to liquidate full position"
     gross_quote, sold_base, avg_bid = fill
     bids = (book or {}).get("bids") or []
+    asks = (book or {}).get("asks") or []
     best_bid = safe_float(bids[0][0]) if bids else None
+    best_ask = safe_float(asks[0][0]) if asks else None
     exit_slippage_pct = pct_change(avg_bid, best_bid) if valid_num(best_bid) else None
+    live_spread_pct = spread_pct(best_bid, best_ask) if valid_num(best_bid) and valid_num(best_ask) else None
+    live_imbalance = book_imbalance(book)
+    ticker = (tickers or {}).get(symbol) or {}
+    ticker_ts = safe_float(ticker.get("timestamp"))
+    ticker_age = max(0.0, now_ts() - ticker_ts / 1000.0) if ticker_ts else None
     quote_rate, conversion_source = get_quote_usdt_rate(ex, position["quote"], tickers or {})
     if not valid_num(quote_rate):
         return None, "quote conversion unavailable"
+    conversion_age = None
+    if conversion_source != "USDT":
+        conversion_ticker = (tickers or {}).get(conversion_source) or {}
+        conversion_ts = safe_float(conversion_ticker.get("timestamp"))
+        conversion_age = max(0.0, now_ts() - conversion_ts / 1000.0) if conversion_ts else None
+        if conversion_age is None or conversion_age > MAX_POSITION_DATA_AGE_SECONDS:
+            return None, "quote-to-USDT conversion ticker missing timestamp or stale"
 
     exit_fee_rate = safe_float(position.get("exit_fee_rate"), position["entry_fee_rate"])
     net_quote = gross_quote * (1.0 - exit_fee_rate)
@@ -717,7 +746,14 @@ def mark_position(ex, position, tickers):
         "gross_quote": gross_quote, "net_quote": net_quote, "avg_bid": avg_bid,
         "liquidation_usdt": liquidation_usdt, "pnl_usdt": pnl_usdt,
         "pnl_pct": pnl_pct, "quote_conversion_source": conversion_source,
-        "best_bid": best_bid, "exit_slippage_pct": exit_slippage_pct,
+        "best_bid": best_bid, "best_ask": best_ask,
+        "spread_pct": live_spread_pct, "book_imbalance": live_imbalance,
+        "exit_slippage_pct": exit_slippage_pct,
+        "ticker_age_seconds": ticker_age,
+        "quote_conversion_age_seconds": conversion_age,
+        "quote_volume": safe_float(ticker.get("quoteVolume")),
+        "book_timestamp": (book or {}).get("timestamp"),
+        "book_age_seconds": book_age,
     }, "ok"
 
 
@@ -772,6 +808,8 @@ def close_position(symbol, mark, reason):
             "pnl_usdt": pnl, "pnl_pct": mark["pnl_pct"],
             "highest_unrealized_pct": position.get("highest_net_pct", 0.0),
             "lowest_unrealized_pct": position.get("lowest_net_pct", 0.0),
+            "highest_unrealized_pnl_usdt": position.get("highest_net_pnl_usdt", 0.0),
+            "protected_profit_floor_usdt": position.get("protected_profit_floor_usdt", 0.0),
             "entry_score": position.get("best_score_at_entry"),
             "last_momentum": position.get("latest_momentum"),
             "entry_fee_rate": position.get("entry_fee_rate"),
@@ -805,44 +843,221 @@ def close_position(symbol, mark, reason):
     telegram(message, key=f"exit-{symbol}-{int(closed_at)}")
 
 
-def update_position_momentum(symbol, metrics):
-    """Track 20s/60s impulse health for open-position exit decisions."""
-    if not metrics:
+def fetch_position_trade_flow(ex, symbol, quote_rate):
+    """Best-effort recent taker buy/sell flow; missing tape data is neutral, not bearish."""
+    if not valid_num(quote_rate):
+        return {"available": False, "reason": "quote conversion unavailable"}
+    try:
+        trades = ex.fetch_trades(symbol, limit=100)
+    except Exception as exc:
+        log.debug("Recent trade-flow lookup unavailable for %s: %s", symbol, exc)
+        return {"available": False, "reason": "trade feed unavailable"}
+
+    cutoff_ms = int((now_ts() - 60.0) * 1000)
+    buy_quote = 0.0
+    sell_quote = 0.0
+    newest_ms = None
+    count = 0
+    for trade in trades or []:
+        ts = safe_float(trade.get("timestamp"))
+        side = str(trade.get("side") or "").lower()
+        price = safe_float(trade.get("price"))
+        amount = safe_float(trade.get("amount"))
+        if ts is None or ts < cutoff_ms or side not in ("buy", "sell") or not valid_num(price) or not valid_num(amount):
+            continue
+        quote_value_usdt = price * amount * quote_rate
+        if side == "buy":
+            buy_quote += quote_value_usdt
+        else:
+            sell_quote += quote_value_usdt
+        newest_ms = max(newest_ms or ts, ts)
+        count += 1
+
+    total = buy_quote + sell_quote
+    age = max(0.0, now_ts() - newest_ms / 1000.0) if newest_ms else None
+    if count == 0 or total <= 0:
+        return {"available": False, "reason": "no timestamped aggressor trades in last 60s", "trade_count": 0}
+    ratio = buy_quote / sell_quote if sell_quote > 0 else (10.0 if buy_quote > 0 else None)
+    return {
+        "available": ratio is not None and age is not None and age <= MAX_POSITION_DATA_AGE_SECONDS,
+        "buy_quote_usdt": buy_quote, "sell_quote_usdt": sell_quote,
+        "total_quote_usdt": total, "buy_sell_ratio": ratio,
+        "trade_count": count, "newest_trade_age_seconds": age,
+    }
+
+
+def cached_position_structure(symbol, live_price):
+    """Read cached 15m/1h structure without making a blocking candle request."""
+    cached = timeframe_cache.get(symbol, {})
+    c15 = cached.get("15m") or {}
+    c1h = cached.get("1h") or {}
+    now = now_ts()
+    age15 = now - safe_float(c15.get("time"), 0.0)
+    age1h = now - safe_float(c1h.get("time"), 0.0)
+    closes15 = c15.get("completed_closes") or []
+    rsi_live = rsi_wilder(closes15 + [live_price], 14) if closes15 else None
+    e15 = safe_float(c15.get("ema20"))
+    e1h20 = safe_float(c1h.get("ema20"))
+    e1h50 = safe_float(c1h.get("ema50"))
+    rsi_prev = safe_float(c15.get("previous_rsi"))
+    volumes15 = c15.get("completed_volumes") or []
+    volume_ratio = None
+    if len(volumes15) >= 21:
+        baseline = sum(volumes15[-21:-1]) / 20.0
+        if baseline > 0:
+            volume_ratio = volumes15[-1] / baseline
+    history = list(symbol_history[symbol])
+    # Exclude the just-appended current price so a fresh low can actually
+    # register as a support break instead of making support automatically intact.
+    prior_history = history[:-1] if history else []
+    recent = [price for ts, price in prior_history if ts >= now - 60.0]
+    support = min(recent) if recent else None
+    support_intact = (live_price >= support) if valid_num(support) else None
+    fresh15 = bool(c15 and age15 <= max(180.0, TIMEFRAME_15M_CACHE_SECONDS * 3))
+    fresh1h = bool(c1h and age1h <= max(900.0, TIMEFRAME_1H_CACHE_SECONDS * 3))
+    fifteen_ok = bool(fresh15 and valid_num(e15) and live_price > e15 and
+                       valid_num(rsi_live) and valid_num(rsi_prev) and rsi_live >= 45.0 and rsi_live >= rsi_prev)
+    hourly_ok = bool(fresh1h and valid_num(e1h20) and valid_num(e1h50) and
+                     live_price > e1h50 and (e1h20 >= e1h50 or c1h.get("ema20_rising", False)))
+    return {
+        "15m_fresh": fresh15, "1h_fresh": fresh1h,
+        "15m_ema20": e15, "15m_rsi_live": rsi_live,
+        "15m_rsi_previous": rsi_prev, "15m_ok": fifteen_ok,
+        "1h_ema20": e1h20, "1h_ema50": e1h50, "1h_ok": hourly_ok,
+        "15m_age_seconds": age15 if c15 else None,
+        "1h_age_seconds": age1h if c1h else None,
+        "15m_volume_ratio": volume_ratio,
+        "support_price_60s": support,
+        "support_intact": support_intact,
+    }
+
+
+def update_position_momentum(symbol, metrics, health):
+    """Count repeated multi-factor recovery/deterioration, not isolated red ticks."""
+    if not metrics or not health:
         return
+    now = now_ts()
+    r20 = safe_float(metrics.get("return_20s_pct"))
+    r60 = safe_float(metrics.get("return_60s_pct"))
+    acceleration = safe_float(metrics.get("acceleration_pct"))
+    score = safe_float(metrics.get("score"))
+    imbalance = safe_float(health.get("book_imbalance"))
+    spread = safe_float(health.get("spread_pct"))
+    pullback = safe_float(metrics.get("pullback_from_60s_high_pct"))
+    flow_ratio = safe_float(health.get("trade_flow_buy_sell_ratio"))
+    flow_size = safe_float(health.get("trade_flow_total_usdt"), 0.0) or 0.0
+    flow_meaningful = bool(health.get("trade_flow_available") and flow_size >= 0.10)
+    if None in (r20, r60, acceleration, score):
+        return
+
     with state_lock:
         position = positions.get(symbol)
         if not position:
             return
-        position["last_momentum_score"] = metrics["score"]
+        entry_score = safe_float(position.get("best_score_at_entry"), score) or score
+
+        recovery_votes = sum((
+            r20 > 0.03,
+            r60 >= 0.00,
+            acceleration > 0.00,
+            imbalance is not None and imbalance >= 1.05,
+            health.get("15m_ok") is True,
+            health.get("1h_ok") is True,
+            health.get("support_intact") is True,
+            (safe_float(health.get("15m_volume_ratio")) or 0.0) >= 1.0 and r20 > 0,
+            flow_meaningful and flow_ratio is not None and flow_ratio >= 1.20,
+        ))
+        adverse_votes = sum((
+            r20 <= MOMENTUM_WEAK_20S_PCT,
+            r60 <= MOMENTUM_WEAK_60S_PCT,
+            acceleration < 0.0,
+            score <= entry_score - MOMENTUM_SCORE_DROP,
+            imbalance is not None and imbalance < WEAK_BID_IMBALANCE,
+            health.get("15m_fresh") and not health.get("15m_ok"),
+            pullback is not None and pullback <= -0.35,
+            spread is not None and spread > MAX_SPREAD_PCT,
+            health.get("support_intact") is False,
+            (safe_float(health.get("15m_volume_ratio")) or 0.0) >= 1.2 and r20 < 0,
+            safe_float(metrics.get("return_1m_pct"), 0.0) <= -0.10,
+            flow_meaningful and flow_ratio is not None and flow_ratio <= 0.80,
+        ))
+        severe = bool(
+            r20 <= SEVERE_REVERSAL_20S_PCT and
+            r60 <= SEVERE_REVERSAL_60S_PCT and acceleration < 0 and
+            (imbalance is not None and imbalance < SEVERE_BID_IMBALANCE) and
+            (flow_ratio is None or flow_ratio < 0.60)
+        )
+        recovery = recovery_votes >= 3 and adverse_votes <= 2
+        adverse = adverse_votes >= 4 and recovery_votes <= 1
+
+        position["last_momentum_score"] = score
+        position["last_momentum_at"] = now
         position["latest_momentum"] = {
-            "score": metrics["score"],
-            "return_20s_pct": metrics["return_20s_pct"],
-            "return_60s_pct": metrics["return_60s_pct"],
-            "acceleration_pct": metrics["acceleration_pct"],
-            "return_1m_pct": metrics["return_1m_pct"],
-            "return_2m_pct": metrics["return_2m_pct"],
+            "score": score, "return_20s_pct": r20, "return_60s_pct": r60,
+            "acceleration_pct": acceleration,
+            "return_1m_pct": metrics.get("return_1m_pct"),
+            "return_2m_pct": metrics.get("return_2m_pct"),
+            "pullback_from_60s_high_pct": pullback,
+            "recovery_votes": recovery_votes, "adverse_votes": adverse_votes,
+            "recovery_signal": bool(recovery), "adverse_signal": bool(adverse),
+            "severe_reversal": bool(severe),
         }
-        weak = (
-            metrics["score"] <= position.get("best_score_at_entry", metrics["score"]) - MOMENTUM_SCORE_DROP
-            and metrics["return_20s_pct"] <= MOMENTUM_WEAK_20S_PCT
-            and metrics["return_60s_pct"] <= MOMENTUM_WEAK_60S_PCT
-            and metrics["acceleration_pct"] <= 0
-        )
-        position["momentum_weak_cycles"] = (
-            position.get("momentum_weak_cycles", 0) + 1 if weak else 0
-        )
-        severe = (
-            metrics["return_20s_pct"] <= SEVERE_REVERSAL_20S_PCT
-            and metrics["return_60s_pct"] <= SEVERE_REVERSAL_60S_PCT
-        )
-        position["severe_reversal_cycles"] = (
-            position.get("severe_reversal_cycles", 0) + 1 if severe else 0
-        )
+        position["latest_health"] = dict(health)
+        if recovery:
+            position["momentum_recovery_cycles"] = position.get("momentum_recovery_cycles", 0) + 1
+            position["momentum_weak_cycles"] = 0
+            position["severe_reversal_cycles"] = 0
+        elif adverse:
+            position["momentum_weak_cycles"] = position.get("momentum_weak_cycles", 0) + 1
+            position["momentum_recovery_cycles"] = 0
+            position["severe_reversal_cycles"] = (
+                position.get("severe_reversal_cycles", 0) + 1 if severe else 0
+            )
+        else:
+            # Mixed evidence is inconclusive; do not force an ordinary loss exit.
+            position["momentum_weak_cycles"] = 0
+            position["momentum_recovery_cycles"] = 0
+            position["severe_reversal_cycles"] = 0
+
+
+def profit_giveback_allowance_usdt(health):
+    """Small USDT giveback; widen slightly only when several growth signals agree."""
+    if (not health or health.get("ticker_age_seconds") is None or
+            health.get("ticker_age_seconds") > MAX_POSITION_DATA_AGE_SECONDS or
+            health.get("book_imbalance") is None or health.get("spread_pct") is None):
+        return PROFIT_LOCK_WEAK_GIVEBACK_USDT
+    strong_votes = sum((
+        health.get("momentum_20s_positive") is True,
+        health.get("momentum_60s_positive") is True,
+        health.get("acceleration_positive") is True,
+        (safe_float(health.get("book_imbalance")) or 0.0) >= 1.05,
+        health.get("15m_ok") is True,
+        health.get("1h_ok") is True,
+        health.get("support_intact") is True,
+        (safe_float(health.get("15m_volume_ratio")) or 0.0) >= 1.0,
+        health.get("trade_flow_available") is True and (safe_float(health.get("trade_flow_buy_sell_ratio")) or 0.0) >= 1.20,
+    ))
+    weak_votes = sum((
+        health.get("momentum_20s_positive") is False,
+        health.get("momentum_60s_positive") is False,
+        health.get("acceleration_positive") is False,
+        (safe_float(health.get("book_imbalance")) or 1.0) < WEAK_BID_IMBALANCE,
+        health.get("15m_fresh") is True and health.get("15m_ok") is False,
+        (safe_float(health.get("spread_pct")) or 0.0) > MAX_SPREAD_PCT,
+        health.get("support_intact") is False,
+        health.get("trade_flow_available") is True and (safe_float(health.get("trade_flow_buy_sell_ratio")) or 10.0) <= 0.80,
+    ))
+    if weak_votes >= 3:
+        return PROFIT_LOCK_WEAK_GIVEBACK_USDT
+    if strong_votes >= 4:
+        return PROFIT_LOCK_STRONG_GIVEBACK_USDT
+    return PROFIT_LOCK_BASE_GIVEBACK_USDT
 
 
 def position_manager_loop():
-    """Continuously mark positions and exit on risk/profit/momentum conditions."""
+    """Reassess each open paper position every five seconds using fresh market evidence."""
     while True:
+        cycle_start = now_ts()
         try:
             with state_lock:
                 snapshot = [(symbol, dict(position)) for symbol, position in positions.items()]
@@ -854,10 +1069,72 @@ def position_manager_loop():
                     tickers = {}
 
                 for symbol, position in snapshot:
+                    ticker = (tickers or {}).get(symbol) or {}
+                    last = safe_float(ticker.get("last"))
+                    ticker_ts = safe_float(ticker.get("timestamp"))
+                    ticker_age = max(0.0, now_ts() - ticker_ts / 1000.0) if ticker_ts else None
+                    if not valid_num(last):
+                        log.warning("Position monitor %s: missing live ticker; retaining safety checks for next cycle", symbol)
+                        continue
+
+                    # Maintain a position-specific rolling price history. Avoid duplicate
+                    # samples when scanner and manager receive nearly simultaneous ticks.
+                    with state_lock:
+                        hist = symbol_history[symbol]
+                        if not hist or now_ts() - hist[-1][0] >= 2.0:
+                            hist.append((now_ts(), last))
+
                     mark, error = mark_position(manager_exchange, position, tickers)
                     if not mark:
                         log.warning("Position monitor %s: %s", symbol, error)
                         continue
+
+                    # Recheck the current verified taker fee when its cache expires.
+                    # If a fresh fee lookup is unavailable, retain the last verified rate;
+                    # never substitute a made-up fee.
+                    old_exit_fee = safe_float(position.get("exit_fee_rate"), position.get("entry_fee_rate"))
+                    fresh_fee, fresh_fee_source = get_fee_rate(manager_exchange, symbol)
+                    if fresh_fee is not None:
+                        position["exit_fee_rate"] = fresh_fee
+                        position["exit_fee_source"] = fresh_fee_source
+                        with state_lock:
+                            if symbol in positions:
+                                positions[symbol]["exit_fee_rate"] = fresh_fee
+                                positions[symbol]["exit_fee_source"] = fresh_fee_source
+                        if old_exit_fee is None or abs(fresh_fee - old_exit_fee) > 1e-12:
+                            mark, error = mark_position(manager_exchange, position, tickers)
+                            if not mark:
+                                log.warning("Position re-mark %s after fee refresh failed: %s", symbol, error)
+                                continue
+
+                    quote_rate, _ = get_quote_usdt_rate(manager_exchange, position["quote"], tickers)
+                    metrics = calculate_momentum(symbol, ticker, quote_rate) if valid_num(quote_rate) else None
+                    trade_flow = fetch_position_trade_flow(manager_exchange, symbol, quote_rate)
+                    structure = cached_position_structure(symbol, last)
+                    health = {
+                        **structure,
+                        "book_imbalance": mark.get("book_imbalance"),
+                        "spread_pct": mark.get("spread_pct"),
+                        "exit_slippage_pct": mark.get("exit_slippage_pct"),
+                        "ticker_age_seconds": ticker_age,
+                        "quote_volume": mark.get("quote_volume"),
+                        "trade_flow_available": trade_flow.get("available", False),
+                        "trade_flow_buy_sell_ratio": trade_flow.get("buy_sell_ratio"),
+                        "trade_flow_buy_usdt": trade_flow.get("buy_quote_usdt"),
+                        "trade_flow_sell_usdt": trade_flow.get("sell_quote_usdt"),
+                        "trade_flow_total_usdt": trade_flow.get("total_quote_usdt"),
+                        "trade_flow_age_seconds": trade_flow.get("newest_trade_age_seconds"),
+                        "trade_flow_count": trade_flow.get("trade_count", 0),
+                        "momentum_20s_positive": (metrics.get("return_20s_pct", 0) > 0) if metrics else None,
+                        "momentum_60s_positive": (metrics.get("return_60s_pct", 0) >= 0) if metrics else None,
+                        "acceleration_positive": (metrics.get("acceleration_pct", 0) > 0) if metrics else None,
+                    }
+                    if metrics and ticker_age is not None and ticker_age <= MAX_POSITION_DATA_AGE_SECONDS:
+                        update_position_momentum(symbol, metrics, health)
+                    elif ticker_age is None:
+                        log.warning("Position monitor %s: ticker timestamp unavailable; no new momentum confirmation this cycle", symbol)
+                    elif ticker_age > MAX_POSITION_DATA_AGE_SECONDS:
+                        log.warning("Position monitor %s: ticker stale (%.1fs); no momentum decision this cycle", symbol, ticker_age)
 
                     with state_lock:
                         current = positions.get(symbol)
@@ -866,54 +1143,90 @@ def position_manager_loop():
                         current["last_net_pct"] = mark["pnl_pct"]
                         current["last_net_pnl_usdt"] = mark["pnl_usdt"]
                         current["last_liquidation_usdt"] = mark["liquidation_usdt"]
-                        current["highest_net_pct"] = max(current.get("highest_net_pct", -999.0), mark["pnl_pct"])
-                        current["lowest_net_pct"] = min(current.get("lowest_net_pct", 999.0), mark["pnl_pct"])
+                        current["highest_net_pct"] = max(safe_float(current.get("highest_net_pct"), -999.0), mark["pnl_pct"])
+                        current["lowest_net_pct"] = min(safe_float(current.get("lowest_net_pct"), 999.0), mark["pnl_pct"])
+                        # Exact USDT high-water mark: every new increase is recorded,
+                        # including +0.0001 USDT changes. No percentage threshold is used.
+                        previous_peak_usdt = safe_float(current.get("highest_net_pnl_usdt"), -999.0)
+                        if mark["pnl_usdt"] > previous_peak_usdt:
+                            current["highest_net_pnl_usdt"] = mark["pnl_usdt"]
+                            current["highest_profit_updated_at"] = utc_text()
+                        peak_usdt = safe_float(current.get("highest_net_pnl_usdt"), mark["pnl_usdt"])
                         current["last_checked_at"] = utc_text()
+                        current["last_health_check"] = health
+                        current["last_fee_source"] = current.get("exit_fee_source", current.get("fee_source"))
                         age_seconds = max(0.0, now_ts() - current["opened_at"])
-                        highest = current["highest_net_pct"]
-                        momentum = current.get("latest_momentum") or {}
                         weak_cycles = current.get("momentum_weak_cycles", 0)
                         severe_cycles = current.get("severe_reversal_cycles", 0)
+                        momentum_at = safe_float(current.get("last_momentum_at"), 0.0)
+                        momentum_age = now_ts() - momentum_at if momentum_at else float("inf")
+                        momentum_fresh = 0 <= momentum_age <= MAX_POSITION_DATA_AGE_SECONDS
 
                     reason = None
-                    # 1) Absolute hard stop always wins, regardless of momentum or age.
+                    # 1) Emergency loss limit overrides all recovery/growth logic.
                     if mark["pnl_pct"] <= HARD_STOP_NET_PCT:
-                        reason = f"hard net stop-loss reached ({HARD_STOP_NET_PCT:.2f}%)"
+                        reason = f"hard net stop-loss reached ({HARD_STOP_NET_PCT:.2f}% net)"
 
-                    # 2) Profit protection: no fixed take-profit that cuts a strong runner.
-                    # The giveback allowance tightens in the first profit band, then
-                    # allows a little more room for larger trends while preserving gains.
-                    elif highest >= TRAIL_ACTIVATION_NET_PCT:
-                        if highest >= 2.0:
-                            giveback = TRAIL_GIVEBACK_2PCT
-                        elif highest >= 1.0:
-                            giveback = TRAIL_GIVEBACK_1PCT
-                        else:
-                            giveback = TRAIL_GIVEBACK_PCT
-                        if mark["pnl_pct"] > 0 and highest - mark["pnl_pct"] >= giveback:
-                            reason = f"dynamic trailing profit protection (peak {highest:.3f}%, giveback {giveback:.2f}%)"
+                    # 2) Continuous profit locking. Every new high is saved; the exit
+                    # allowance is tiny and adapts to independently confirmed strength.
+                    elif peak_usdt >= PROFIT_LOCK_ACTIVATION_USDT:
+                        giveback_usdt = min(
+                            profit_giveback_allowance_usdt(health),
+                            max(0.00001, peak_usdt * 0.20)
+                        )
+                        protected_floor = max(0.0, peak_usdt - giveback_usdt)
+                        with state_lock:
+                            if symbol in positions:
+                                positions[symbol]["protected_profit_floor_usdt"] = protected_floor
+                                positions[symbol]["profit_giveback_allowance_usdt"] = giveback_usdt
+                        if mark["pnl_usdt"] <= protected_floor and protected_floor > 0:
+                            reason = (
+                                f"continuous net-profit protection: peak +{peak_usdt:.5f} USDT, "
+                                f"protected floor +{protected_floor:.5f} USDT, "
+                                f"allowed giveback {giveback_usdt:.5f} USDT"
+                            )
 
-                    # 3) Exit a losing trade only after repeated momentum deterioration.
-                    # A recovering/valid setup is allowed time to recover, but never
-                    # beyond the hard stop or maximum safety duration.
-                    if reason is None and mark["pnl_pct"] < 0:
-                        if severe_cycles >= 2:
-                            reason = "confirmed strong downward momentum reversal"
-                        elif weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES:
-                            reason = "confirmed loss of buying momentum while position is losing"
+                    # 3) Losing positions: repeated multi-factor evidence is the engine.
+                    # Recovery votes reset deterioration counters; mixed evidence waits.
+                    if reason is None and mark["pnl_usdt"] < 0:
+                        if momentum_fresh and severe_cycles >= 2:
+                            reason = "repeated severe reversal: momentum and bid support confirm downside"
+                        elif momentum_fresh and weak_cycles >= MOMENTUM_CONFIRMATION_CYCLES:
+                            reason = "repeated multi-factor deterioration: recovery setup invalidated"
+                        elif not momentum_fresh:
+                            log.warning("Position monitor %s: fresh momentum unavailable; holding decision deferred, hard stop remains active", symbol)
 
-                    # 4) Maximum duration is a safety cap only, never a minimum hold.
+                    # 4) Maximum duration is a safety cap, never a minimum holding time.
                     if reason is None and age_seconds >= MAX_HOLDING_MINUTES * 60:
                         reason = f"maximum safety holding time reached ({MAX_HOLDING_MINUTES} min)"
 
                     if reason:
                         close_position(symbol, mark, reason)
+                    else:
+                        log.info(
+                            "POSITION CHECK | %s | net=%+.5f USDT (%+.3f%%) | peak=%+.5f USDT | "
+                            "lock-floor=%+.5f | 20s/60s=%s/%s | bid/ask=%.3f | spread=%s | "
+                            "1m/2m=%s/%s | flow=%s | support=%s | weak/recovery=%s/%s | ticker_age=%s",
+                            symbol, mark["pnl_usdt"], mark["pnl_pct"], peak_usdt,
+                            safe_float(current.get("protected_profit_floor_usdt"), 0.0) or 0.0,
+                            f"{metrics['return_20s_pct']:+.3f}%" if metrics else "n/a",
+                            f"{metrics['return_60s_pct']:+.3f}%" if metrics else "n/a",
+                            safe_float(mark.get("book_imbalance"), 0.0) or 0.0,
+                            f"{mark['spread_pct']:.3f}%" if mark.get("spread_pct") is not None else "n/a",
+                            f"{metrics['return_1m_pct']:+.3f}%" if metrics else "n/a",
+                            f"{metrics['return_2m_pct']:+.3f}%" if metrics else "n/a",
+                            f"{trade_flow['buy_sell_ratio']:.2f}" if trade_flow.get("available") and trade_flow.get("buy_sell_ratio") is not None else "n/a",
+                            "intact" if health.get("support_intact") is True else ("broken" if health.get("support_intact") is False else "unknown"),
+                            weak_cycles, current.get("momentum_recovery_cycles", 0),
+                            f"{ticker_age:.1f}s" if ticker_age is not None else "unknown"
+                        )
 
                 persist_state()
 
         except Exception:
             log.exception("Position manager loop error")
-        time.sleep(POSITION_CHECK_SECONDS)
+        elapsed = now_ts() - cycle_start
+        time.sleep(max(0.1, POSITION_CHECK_SECONDS - elapsed))
 
 
 def scanner_loop():
@@ -948,7 +1261,6 @@ def scanner_loop():
                 metrics = calculate_momentum(symbol, ticker, quote_rate)
                 if metrics:
                     valid_history += 1
-                    update_position_momentum(symbol, metrics)
                     eligible, reason = entry_eligible(metrics)
                     if eligible:
                         candidates.append(metrics)
@@ -1079,10 +1391,12 @@ def initialize():
         MIN_ORDERBOOK_IMBALANCE
     )
     log.info(
-        "EXIT: no minimum hold | hard stop=%.2f%% | confirmed momentum-loss exit after %s scans | "
-        "dynamic trailing activation=%.2f%% | max safety hold=%sm",
+        "EXIT: 5s full position checks | hard stop=%.2f%% | multi-factor loss exit after %s checks | "
+        "continuous profit lock activation=%.5f USDT | giveback base/strong/weak=%.5f/%.5f/%.5f USDT | max safety hold=%sm",
         HARD_STOP_NET_PCT, MOMENTUM_CONFIRMATION_CYCLES,
-        TRAIL_ACTIVATION_NET_PCT, MAX_HOLDING_MINUTES
+        PROFIT_LOCK_ACTIVATION_USDT, PROFIT_LOCK_BASE_GIVEBACK_USDT,
+        PROFIT_LOCK_STRONG_GIVEBACK_USDT, PROFIT_LOCK_WEAK_GIVEBACK_USDT,
+        MAX_HOLDING_MINUTES
     )
     log.info("No order placement, transfer or withdrawal methods are called.")
 
@@ -1102,6 +1416,7 @@ def start_workers():
             f"Scan interval: {SCAN_INTERVAL_SECONDS}s\n"
             f"Maximum positions: {MAX_OPEN_POSITIONS}\n"
             f"Target allocation: ${POSITION_BUDGET_USDT:.2f} each\n"
+            "Position checks: every 5 seconds. Continuous net-profit locking enabled.\n"
             "No real orders will be placed.",
             key="startup"
         )
@@ -1154,8 +1469,12 @@ def status():
             "minimum_entry_timeframe": "15m",
             "minimum_holding_time_seconds": 0,
             "hard_stop_net_pct": HARD_STOP_NET_PCT,
-            "trail_activation_net_pct": TRAIL_ACTIVATION_NET_PCT,
+            "profit_lock_activation_usdt": PROFIT_LOCK_ACTIVATION_USDT,
+            "profit_lock_base_giveback_usdt": PROFIT_LOCK_BASE_GIVEBACK_USDT,
+            "profit_lock_strong_giveback_usdt": PROFIT_LOCK_STRONG_GIVEBACK_USDT,
+            "profit_lock_weak_giveback_usdt": PROFIT_LOCK_WEAK_GIVEBACK_USDT,
             "momentum_confirmation_cycles": MOMENTUM_CONFIRMATION_CYCLES,
+            "loss_exit_engine": "multi-factor repeated momentum, bid/ask pressure, spread, pullback and cached 15m/1h structure",
             "maximum_holding_minutes_safety_cap": MAX_HOLDING_MINUTES,
             "trend_confirmation_timeframe": "1h",
             "entry_candle_mode": "developing_15m_provisional",
