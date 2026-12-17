@@ -11,18 +11,20 @@ import requests
 
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode, quote
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify
 
 # ============================================================
-# MATU - BITGET P2P MARKET MONITOR
-# READ ONLY - NO ORDERS, PAYMENTS, RELEASES OR TRANSFERS
+# MATU - BITGET CLASSIC P2P MONITOR
+# READ ONLY - NO TRADES, RELEASES OR TRANSFERS
 # ============================================================
 
-APP_NAME = "MATU P2P MONITOR"
+APP_NAME = "MATU CLASSIC P2P MONITOR"
 
 BASE_URL = "https://api.bitget.com"
-AD_LIST_ENDPOINT = "/api/v3/p2p/ad-list"
+
+MERCHANT_ENDPOINT = "/api/v2/p2p/merchantList"
+ADVERTISEMENT_ENDPOINT = "/api/v2/p2p/advList"
 
 PORT = int(os.getenv("PORT", "10000"))
 SCAN_INTERVAL = max(5, int(os.getenv("SCAN_INTERVAL", "5")))
@@ -31,8 +33,7 @@ REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
 TOKEN = os.getenv("TOKEN", "USDT").upper()
 FIAT = os.getenv("FIAT", "NGN").upper()
 
-PAGE_NUMBER = int(os.getenv("PAGE_NUMBER", "1"))
-PAGE_LIMIT = min(10, max(1, int(os.getenv("PAGE_LIMIT", "10"))))
+PAGE_LIMIT = min(20, max(1, int(os.getenv("PAGE_LIMIT", "20"))))
 
 MIN_COMPLETED_ORDERS = int(
     os.getenv("MIN_COMPLETED_ORDERS", "500")
@@ -47,8 +48,18 @@ REQUIRE_VERIFIED_MERCHANT = (
     in ("1", "true", "yes")
 )
 
-TRADE_AMOUNT = os.getenv("TRADE_AMOUNT", "0")
-HEARTBEAT_SECONDS = int(os.getenv("HEARTBEAT_SECONDS", "900"))
+# Merchant statistics refresh interval.
+MERCHANT_CACHE_SECONDS = int(
+    os.getenv("MERCHANT_CACHE_SECONDS", "300")
+)
+
+HEARTBEAT_SECONDS = int(
+    os.getenv("HEARTBEAT_SECONDS", "900")
+)
+
+# Classic API requires a startTime for advertisement queries.
+# Search the previous 90 days, the documented maximum interval.
+AD_LOOKBACK_DAYS = 90
 
 # ============================================================
 # CREDENTIALS
@@ -59,13 +70,14 @@ API_SECRET = os.getenv("BITGET_API_SECRET", "").strip()
 API_PASSPHRASE = os.getenv("BITGET_API_PASSPHRASE", "").strip()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+
 CHAT_ID = (
     os.getenv("TELEGRAM_CHAT_ID", "")
     or os.getenv("CHAT_ID", "")
 ).strip()
 
 # ============================================================
-# LOGGING AND FLASK
+# LOGGING / HTTP / FLASK
 # ============================================================
 
 logging.basicConfig(
@@ -74,8 +86,8 @@ logging.basicConfig(
 )
 
 log = logging.getLogger(APP_NAME)
-session = requests.Session()
 
+session = requests.Session()
 app = Flask(__name__)
 
 # ============================================================
@@ -88,7 +100,8 @@ scanner_start_lock = threading.Lock()
 scanner_thread = None
 
 last_snapshot = None
-last_snapshot_signature = None
+last_signature = None
+
 last_scan_time = None
 last_successful_scan = None
 last_heartbeat = 0
@@ -97,10 +110,14 @@ last_error = None
 scanner_status = "starting"
 scan_count = 0
 
-last_raw_buy_count = 0
-last_raw_sell_count = 0
-last_qualified_buy_count = 0
-last_qualified_sell_count = 0
+merchant_cache = {}
+merchant_cache_time = 0
+
+raw_buy_count = 0
+raw_sell_count = 0
+qualified_buy_count = 0
+qualified_sell_count = 0
+unmatched_merchant_count = 0
 
 
 # ============================================================
@@ -112,23 +129,28 @@ def now_utc():
 
 
 def decimal_value(value, default="0"):
+
     if value is None or value == "":
         return Decimal(default)
 
     try:
         return Decimal(str(value).replace(",", "").strip())
+
     except (InvalidOperation, TypeError, ValueError):
         return Decimal(default)
 
 
 def safe_int(value, default=0):
+
     try:
         return int(decimal_value(value))
+
     except Exception:
         return default
 
 
 def clean_text(value):
+
     if value is None:
         return ""
 
@@ -142,35 +164,39 @@ def clean_text(value):
 
 
 def first_value(data, keys, default=None):
+
     if not isinstance(data, dict):
         return default
 
     for key in keys:
+
         value = data.get(key)
+
         if value is not None and value != "":
             return value
 
     return default
 
 
-def truthy(value):
-    if isinstance(value, bool):
-        return value
+def normalized_rate(value):
 
-    if isinstance(value, (int, float, Decimal)):
-        return value > 0
+    rate = decimal_value(value)
 
-    if value is None:
-        return False
+    if rate > 1:
+        rate /= Decimal("100")
 
-    return str(value).strip().lower() in {
-        "true", "yes", "1", "verified",
-        "certified", "gold", "merchant"
-    }
+    return rate
+
+
+def normalize_name(value):
+
+    return " ".join(
+        clean_text(value).strip().lower().split()
+    )
 
 
 # ============================================================
-# CONFIGURATION VALIDATION
+# CONFIGURATION
 # ============================================================
 
 def validate_config():
@@ -186,23 +212,26 @@ def validate_config():
     }
 
     for name, value in required.items():
+
         if not value:
             missing.append(name)
 
     if missing:
+
         raise RuntimeError(
             "Missing environment variables: "
             + ", ".join(missing)
         )
 
     if not Decimal("0") <= MIN_COMPLETION_RATE <= Decimal("1"):
+
         raise RuntimeError(
             "MIN_COMPLETION_RATE must be between 0 and 1"
         )
 
 
 # ============================================================
-# BITGET AUTHENTICATION
+# BITGET CLASSIC SIGNATURE
 # ============================================================
 
 def generate_signature(timestamp, method, request_path):
@@ -222,9 +251,9 @@ def generate_signature(timestamp, method, request_path):
     return base64.b64encode(digest).decode("utf-8")
 
 
-def bitget_get(endpoint, params):
+def bitget_get(endpoint, params=None):
 
-    timestamp = str(int(time.time() * 1000))
+    params = params or {}
 
     query_string = urlencode(
         sorted(params.items()),
@@ -236,6 +265,8 @@ def bitget_get(endpoint, params):
 
     if query_string:
         request_path += "?" + query_string
+
+    timestamp = str(int(time.time() * 1000))
 
     signature = generate_signature(
         timestamp,
@@ -258,11 +289,8 @@ def bitget_get(endpoint, params):
         timeout=REQUEST_TIMEOUT
     )
 
-    # IMPORTANT CORRECTION:
-    # Capture Bitget's actual error body instead of hiding it
-    # behind requests' generic HTTPError message.
-
     if not response.ok:
+
         raise RuntimeError(
             f"Bitget HTTP {response.status_code}: "
             f"{response.text[:2000]}"
@@ -270,25 +298,29 @@ def bitget_get(endpoint, params):
 
     try:
         result = response.json()
+
     except ValueError:
+
         raise RuntimeError(
             "Bitget returned invalid JSON: "
             + response.text[:2000]
         )
 
     if not isinstance(result, dict):
+
         raise RuntimeError(
-            "Unexpected Bitget response format: "
-            + str(result)[:2000]
+            "Unexpected Bitget response: "
+            + str(result)[:1500]
         )
 
     if str(result.get("code")) != "00000":
+
         raise RuntimeError(
-            "Bitget API error: "
+            "Bitget API error "
             + str(result.get("code"))
-            + " - "
+            + ": "
             + str(result.get("msg"))
-            + " | Response: "
+            + " | "
             + str(result)[:1500]
         )
 
@@ -322,6 +354,7 @@ def telegram_send(message):
     result = response.json()
 
     if not result.get("ok"):
+
         raise RuntimeError(
             "Telegram error: " + str(result)
         )
@@ -329,23 +362,23 @@ def telegram_send(message):
 
 def telegram_send_long(message):
 
-    max_length = 3800
+    limit = 3800
 
-    if len(message) <= max_length:
+    if len(message) <= limit:
         telegram_send(message)
         return
 
     chunks = []
     remaining = message
 
-    while len(remaining) > max_length:
+    while len(remaining) > limit:
 
         split_at = remaining.rfind(
-            "\n", 0, max_length
+            "\n", 0, limit
         )
 
         if split_at < 500:
-            split_at = max_length
+            split_at = limit
 
         chunks.append(remaining[:split_at])
         remaining = remaining[split_at:].lstrip()
@@ -353,167 +386,177 @@ def telegram_send_long(message):
     if remaining:
         chunks.append(remaining)
 
-    total = len(chunks)
-
     for index, chunk in enumerate(chunks, start=1):
+
         telegram_send(
-            f"MATU REPORT PART {index}/{total}\n\n"
+            f"MATU REPORT PART {index}/{len(chunks)}\n\n"
             + chunk
         )
 
 
 # ============================================================
-# EXTRACT ADVERTISEMENT DATA
+# CLASSIC MERCHANT LIST
 # ============================================================
 
-def extract_ad_list(result):
+def fetch_merchant_list():
+
+    params = {
+        "online": "yes",
+        "limit": "100"
+    }
+
+    result = bitget_get(
+        MERCHANT_ENDPOINT,
+        params
+    )
 
     data = result.get("data")
 
-    if isinstance(data, list):
-        return data
+    if not isinstance(data, dict):
 
-    if isinstance(data, dict):
+        raise RuntimeError(
+            "Unexpected Classic merchant-list response: "
+            + str(result)[:1500]
+        )
 
-        for key in (
-            "list", "records", "ads",
-            "adList", "ad_list", "rows", "items"
-        ):
-            value = data.get(key)
+    merchants = data.get("merchantList", [])
 
-            if isinstance(value, list):
-                return value
+    if not isinstance(merchants, list):
 
-    raise RuntimeError(
-        "Unrecognized Bitget ad-list response structure. "
-        "Response: " + str(result)[:2000]
+        raise RuntimeError(
+            "Classic merchantList is not a list"
+        )
+
+    return merchants
+
+
+def refresh_merchant_cache(force=False):
+
+    global merchant_cache
+    global merchant_cache_time
+
+    now = time.time()
+
+    with state_lock:
+        cache_age = now - merchant_cache_time
+        cache_exists = bool(merchant_cache)
+
+    if (
+        not force
+        and cache_exists
+        and cache_age < MERCHANT_CACHE_SECONDS
+    ):
+        return
+
+    merchants = fetch_merchant_list()
+
+    new_cache = {}
+
+    for merchant in merchants:
+
+        if not isinstance(merchant, dict):
+            continue
+
+        name = first_value(
+            merchant,
+            ["nickName", "merchantName", "username"],
+            None
+        )
+
+        if not name:
+            continue
+
+        key = normalize_name(name)
+
+        new_cache[key] = {
+            "name": clean_text(name),
+            "online": str(
+                merchant.get("isOnline", "")
+            ).lower() == "yes",
+            "total_trades": safe_int(
+                merchant.get("totalTrades", 0)
+            ),
+            "completion_rate": normalized_rate(
+                merchant.get("totalCompletionRate", 0)
+            ),
+            "completion_rate_30d": normalized_rate(
+                merchant.get("completionRate30d", 0)
+            ),
+            "trades_30d": safe_int(
+                merchant.get("trades30d", 0)
+            )
+        }
+
+    with state_lock:
+        merchant_cache = new_cache
+        merchant_cache_time = now
+
+    log.info(
+        "Classic merchant cache refreshed: %s merchants",
+        len(new_cache)
     )
 
 
 # ============================================================
-# FETCH BITGET ADVERTISEMENTS
+# CLASSIC ADVERTISEMENT LIST
 # ============================================================
 
 def fetch_ads(side):
 
+    end_time = int(time.time() * 1000)
+
+    start_time = int(
+        (
+            datetime.now(timezone.utc)
+            - timedelta(days=AD_LOOKBACK_DAYS)
+        ).timestamp() * 1000
+    )
+
     params = {
-        "token": TOKEN,
-        "fiat": FIAT,
+        "startTime": str(start_time),
+        "endTime": str(end_time),
+        "status": "online",
         "side": side,
-        "pageNum": str(PAGE_NUMBER),
-        "limit": str(PAGE_LIMIT)
+        "coin": TOKEN,
+        "fiat": FIAT,
+        "limit": str(PAGE_LIMIT),
+        "language": "en-US",
+        "orderBy": "price",
+        "sourceType": "competitior"
     }
 
-    if decimal_value(TRADE_AMOUNT) > 0:
-        params["amount"] = TRADE_AMOUNT
-
     result = bitget_get(
-        AD_LIST_ENDPOINT,
+        ADVERTISEMENT_ENDPOINT,
         params
     )
 
-    ads = extract_ad_list(result)
+    data = result.get("data")
 
-    if not all(isinstance(ad, dict) for ad in ads):
+    if not isinstance(data, dict):
+
         raise RuntimeError(
-            "Bitget returned unexpected advertisement records"
+            "Unexpected Classic advertisement response: "
+            + str(result)[:1500]
+        )
+
+    ads = data.get("advList", [])
+
+    if not isinstance(ads, list):
+
+        raise RuntimeError(
+            "Classic advList is not a list"
         )
 
     return ads
 
 
 # ============================================================
-# MERCHANT INFORMATION
+# ADVERTISEMENT MERCHANT IDENTIFICATION
 # ============================================================
 
-def merchant_order_count(ad):
+def get_ad_merchant_name(ad):
 
-    return safe_int(
-        first_value(
-            ad,
-            [
-                "completedOrderNum",
-                "completedOrders",
-                "completedOrderCount",
-                "totalTrades",
-                "orderCount"
-            ],
-            0
-        )
-    )
-
-
-def merchant_completion_rate(ad):
-
-    value = first_value(
-        ad,
-        [
-            "completedRate",
-            "completionRate",
-            "completeRate",
-            "totalCompletionRate",
-            "completionRate30d",
-            "completeRate30d"
-        ],
-        0
-    )
-
-    rate = decimal_value(value)
-
-    if rate > 1:
-        rate /= Decimal("100")
-
-    return rate
-
-
-def merchant_verification_status(ad):
-
-    keys = [
-        "isVerified",
-        "verified",
-        "merchantVerified",
-        "isMerchant",
-        "isCertified",
-        "certified",
-        "merchantLevel",
-        "merchantType",
-        "verificationStatus"
-    ]
-
-    for key in keys:
-
-        if key in ad:
-            value = ad.get(key)
-
-            if not isinstance(value, (dict, list)):
-                return truthy(value)
-
-    for nested_key in (
-        "merchant",
-        "merchantInfo",
-        "userInfo",
-        "advertiser",
-        "publisher"
-    ):
-
-        nested = ad.get(nested_key)
-
-        if isinstance(nested, dict):
-
-            for key in keys:
-
-                if key in nested:
-                    value = nested.get(key)
-
-                    if not isinstance(value, (dict, list)):
-                        return truthy(value)
-
-    return None
-
-
-def merchant_name(ad):
-
-    value = first_value(
+    name = first_value(
         ad,
         [
             "merchantName",
@@ -526,10 +569,10 @@ def merchant_name(ad):
         None
     )
 
-    if value:
-        return clean_text(value)
+    if name:
+        return clean_text(name)
 
-    for nested_key in (
+    for key in (
         "merchant",
         "merchantInfo",
         "userInfo",
@@ -537,11 +580,11 @@ def merchant_name(ad):
         "publisher"
     ):
 
-        nested = ad.get(nested_key)
+        nested = ad.get(key)
 
         if isinstance(nested, dict):
 
-            value = first_value(
+            name = first_value(
                 nested,
                 [
                     "merchantName",
@@ -554,79 +597,118 @@ def merchant_name(ad):
                 None
             )
 
-            if value:
-                return clean_text(value)
+            if name:
+                return clean_text(name)
 
-    return "Unknown merchant"
+    return None
+
+
+def get_certification(ad):
+
+    certifications = ad.get(
+        "merchantCertifiedList"
+    )
+
+    if isinstance(certifications, list):
+        return len(certifications) > 0
+
+    return None
+
+
+def enrich_ad(ad, merchant_map):
+
+    name = get_ad_merchant_name(ad)
+
+    merchant = None
+
+    if name:
+        merchant = merchant_map.get(
+            normalize_name(name)
+        )
+
+    certification = get_certification(ad)
+
+    enriched = copy.deepcopy(ad)
+
+    enriched["_merchant_name"] = (
+        name or "Merchant identity unavailable"
+    )
+
+    enriched["_merchant_matched"] = merchant is not None
+
+    enriched["_verified"] = certification
+
+    if merchant:
+
+        enriched["_orders"] = merchant["total_trades"]
+
+        enriched["_rate"] = merchant["completion_rate"]
+
+        enriched["_rate_30d"] = merchant["completion_rate_30d"]
+
+        enriched["_online"] = merchant["online"]
+
+    else:
+
+        enriched["_orders"] = None
+        enriched["_rate"] = None
+        enriched["_rate_30d"] = None
+        enriched["_online"] = None
+
+    return enriched
 
 
 # ============================================================
-# MERCHANT FILTERS
+# FILTERS
 # ============================================================
 
-def qualify_merchants(ads):
+def qualify_ads(ads, merchant_map):
 
     qualified = []
 
+    unmatched = 0
+
     for original_ad in ads:
 
-        ad = copy.deepcopy(original_ad)
-
-        orders = merchant_order_count(ad)
-        rate = merchant_completion_rate(ad)
-        verified = merchant_verification_status(ad)
-
-        if orders < MIN_COMPLETED_ORDERS:
+        if not isinstance(original_ad, dict):
             continue
 
-        if rate < MIN_COMPLETION_RATE:
+        if str(original_ad.get("status", "")).lower() != "online":
             continue
 
-        if REQUIRE_VERIFIED_MERCHANT and verified is not True:
+        if str(original_ad.get("hide", "no")).lower() == "yes":
             continue
 
-        quantity = decimal_value(
-            first_value(
-                ad,
-                [
-                    "quantity",
-                    "availableQuantity",
-                    "availableAmount",
-                    "available",
-                    "remainAmount",
-                    "surplus"
-                ],
-                0
-            )
+        ad = enrich_ad(original_ad, merchant_map)
+
+        if not ad["_merchant_matched"]:
+            unmatched += 1
+            continue
+
+        if ad["_orders"] < MIN_COMPLETED_ORDERS:
+            continue
+
+        if ad["_rate"] < MIN_COMPLETION_RATE:
+            continue
+
+        if REQUIRE_VERIFIED_MERCHANT and ad["_verified"] is not True:
+            continue
+
+        available = decimal_value(
+            ad.get("advSize", 0)
+        ) - decimal_value(
+            ad.get("size", 0)
         )
 
         minimum = decimal_value(
-            first_value(
-                ad,
-                [
-                    "minAmount",
-                    "minTradeAmount",
-                    "minLimit",
-                    "minOrderAmount"
-                ],
-                0
-            )
+            ad.get("minTradeAmount", 0)
         )
 
         maximum = decimal_value(
-            first_value(
-                ad,
-                [
-                    "maxAmount",
-                    "maxTradeAmount",
-                    "maxLimit",
-                    "maxOrderAmount"
-                ],
-                0
-            )
+            ad.get("maxTradeAmount", 0)
         )
 
-        if quantity <= 0:
+        if available <= 0:
             continue
 
         if minimum <= 0 or maximum <= 0:
@@ -635,64 +717,38 @@ def qualify_merchants(ads):
         if maximum < minimum:
             continue
 
-        ad["_orders"] = orders
-        ad["_rate"] = rate
-        ad["_verified"] = verified
-        ad["_quantity"] = quantity
+        ad["_available"] = available
         ad["_minimum"] = minimum
         ad["_maximum"] = maximum
 
         qualified.append(ad)
 
-    return qualified
+    return qualified, unmatched
 
 
 # ============================================================
 # PAYMENT METHODS
 # ============================================================
 
-def get_payment_methods(ad):
+def payment_methods(ad):
 
-    methods = first_value(
-        ad,
-        [
-            "payMethods",
-            "paymentMethods",
-            "paymentMethodList",
-            "payMethodList"
-        ],
-        []
-    )
+    methods = ad.get("paymentMethodList", [])
 
     if not isinstance(methods, list):
         return []
 
-    names = []
+    result = []
 
     for method in methods:
 
-        if isinstance(method, str):
-            names.append(clean_text(method))
-            continue
-
         if isinstance(method, dict):
 
-            name = first_value(
-                method,
-                [
-                    "payMethodName",
-                    "paymentMethod",
-                    "paymentName",
-                    "name",
-                    "methodName"
-                ],
-                None
-            )
+            name = method.get("paymentMethod")
 
             if name:
-                names.append(clean_text(name))
+                result.append(clean_text(name))
 
-    return names
+    return result
 
 
 # ============================================================
@@ -701,13 +757,11 @@ def get_payment_methods(ad):
 
 def format_ad(ad, side):
 
-    name = merchant_name(ad)
-
     price = decimal_value(ad.get("price", 0))
 
-    rate = ad["_rate"] * Decimal("100")
+    rate = ad["_rate"] * 100
 
-    methods = get_payment_methods(ad)
+    methods = payment_methods(ad)
 
     payment_text = (
         ", ".join(methods)
@@ -715,26 +769,26 @@ def format_ad(ad, side):
         else "Not supplied"
     )
 
-    advertisement_id = clean_text(
-        first_value(
-            ad,
-            ["advId", "advertisementId", "adId", "id"],
-            "Not supplied"
-        )
+    verified_text = (
+        "Certification present"
+        if ad["_verified"] is True
+        else "Certification not confirmed"
     )
 
     return (
         f"\n{side.upper()} ADVERTISEMENT\n"
-        f"Merchant: {name}\n"
+        f"Merchant: {ad['_merchant_name']}\n"
         f"Price: NGN {price:,.2f} / USDT\n"
         f"Completed orders: {ad['_orders']:,}\n"
-        f"Completion rate: {rate:.2f}%\n"
-        f"Verification confirmed: {ad['_verified']}\n"
-        f"Available USDT: {ad['_quantity']:,.4f}\n"
+        f"Total completion rate: {rate:.2f}%\n"
+        f"30-day completion: {ad['_rate_30d'] * 100:.2f}%\n"
+        f"Merchant certification: {verified_text}\n"
+        f"Available USDT: {ad['_available']:,.4f}\n"
         f"Minimum: NGN {ad['_minimum']:,.2f}\n"
         f"Maximum: NGN {ad['_maximum']:,.2f}\n"
         f"Payment: {payment_text}\n"
-        f"Advertisement ID: {advertisement_id}\n"
+        f"Advertisement ID: {clean_text(ad.get('advId'))}\n"
+        f"Advertisement number: {clean_text(ad.get('advNo'))}\n"
     )
 
 
@@ -744,11 +798,23 @@ def format_ad(ad, side):
 
 def make_snapshot():
 
+    refresh_merchant_cache()
+
+    with state_lock:
+        merchant_map = copy.deepcopy(merchant_cache)
+
     buy_ads = fetch_ads("buy")
     sell_ads = fetch_ads("sell")
 
-    qualified_buy = qualify_merchants(buy_ads)
-    qualified_sell = qualify_merchants(sell_ads)
+    qualified_buy, unmatched_buy = qualify_ads(
+        buy_ads,
+        merchant_map
+    )
+
+    qualified_sell, unmatched_sell = qualify_ads(
+        sell_ads,
+        merchant_map
+    )
 
     qualified_buy.sort(
         key=lambda ad: decimal_value(ad.get("price", 0)),
@@ -764,12 +830,13 @@ def make_snapshot():
         "sell": qualified_sell,
         "raw_buy": len(buy_ads),
         "raw_sell": len(sell_ads),
+        "unmatched": unmatched_buy + unmatched_sell,
         "scan_time": now_utc()
     }
 
 
 # ============================================================
-# CHANGE DETECTION
+# SNAPSHOT SIGNATURE
 # ============================================================
 
 def snapshot_signature(snapshot):
@@ -778,11 +845,9 @@ def snapshot_signature(snapshot):
 
         return tuple(
             (
-                str(first_value(ad, ["advId", "adId", "id"], "")),
+                str(ad.get("advId", "")),
                 str(ad.get("price", "")),
-                str(ad.get("_quantity", "")),
-                str(ad.get("_minimum", "")),
-                str(ad.get("_maximum", "")),
+                str(ad.get("_available", "")),
                 str(ad.get("_orders", "")),
                 str(ad.get("_rate", "")),
                 str(ad.get("_verified", ""))
@@ -794,7 +859,8 @@ def snapshot_signature(snapshot):
         encode(snapshot["buy"]),
         encode(snapshot["sell"]),
         snapshot["raw_buy"],
-        snapshot["raw_sell"]
+        snapshot["raw_sell"],
+        snapshot["unmatched"]
     )
 
 
@@ -804,99 +870,111 @@ def snapshot_signature(snapshot):
 
 def build_report(snapshot):
 
-    buy_ads = snapshot["buy"]
-    sell_ads = snapshot["sell"]
-
     lines = [
-        "MATU BITGET P2P MONITOR",
-        "========================",
+        "MATU BITGET CLASSIC P2P MONITOR",
+        "================================",
         f"Market: {TOKEN}/{FIAT}",
-        "Status: LIVE API RESPONSE",
+        "Account mode: CLASSIC",
+        "Mode: READ ONLY",
         f"Scan time: {snapshot['scan_time']}",
         f"Scan interval: {SCAN_INTERVAL} seconds",
         "",
         "MERCHANT FILTERS",
-        f"Minimum orders: {MIN_COMPLETED_ORDERS}",
-        f"Minimum completion: {MIN_COMPLETION_RATE * 100}%",
-        f"Verified merchants required: {REQUIRE_VERIFIED_MERCHANT}",
+        f"Minimum completed orders: {MIN_COMPLETED_ORDERS}",
+        f"Minimum total completion: {MIN_COMPLETION_RATE * 100}%",
+        f"Certification required: {REQUIRE_VERIFIED_MERCHANT}",
         "",
         "MARKET COUNTS",
-        f"Raw buy ads: {snapshot['raw_buy']}",
-        f"Raw sell ads: {snapshot['raw_sell']}",
-        f"Qualified buy ads: {len(buy_ads)}",
-        f"Qualified sell ads: {len(sell_ads)}",
+        f"Raw buy advertisements: {snapshot['raw_buy']}",
+        f"Raw sell advertisements: {snapshot['raw_sell']}",
+        f"Qualified buy advertisements: {len(snapshot['buy'])}",
+        f"Qualified sell advertisements: {len(snapshot['sell'])}",
+        f"Unmatched merchant records: {snapshot['unmatched']}",
         "",
         "TOP BUY ADVERTISEMENTS"
     ]
 
-    if buy_ads:
-        for ad in buy_ads[:5]:
+    if snapshot["buy"]:
+
+        for ad in snapshot["buy"][:5]:
             lines.append(format_ad(ad, "BUY"))
+
     else:
         lines.append("No buy advertisements passed all filters.")
 
-    lines.extend(["", "TOP SELL ADVERTISEMENTS"])
+    lines.extend([
+        "",
+        "TOP SELL ADVERTISEMENTS"
+    ])
 
-    if sell_ads:
-        for ad in sell_ads[:5]:
+    if snapshot["sell"]:
+
+        for ad in snapshot["sell"][:5]:
             lines.append(format_ad(ad, "SELL"))
+
     else:
         lines.append("No sell advertisements passed all filters.")
 
     lines.extend([
         "",
         "IMPORTANT",
-        "Prices are advertised prices, not guaranteed executable prices.",
-        "Verification is only accepted when a recognized positive field exists.",
-        "No trades have been executed.",
-        "MATU IS READ ONLY."
+        "Merchant statistics are matched by displayed merchant name.",
+        "Unmatched advertisements are excluded from qualified results.",
+        "Certification is based on the advertisement certification list.",
+        "This does not independently prove KYC or guarantee safety.",
+        "Advertised prices are not guaranteed executable prices.",
+        "No trades, payments, releases or transfers are performed."
     ])
 
     return "\n".join(lines)
 
 
 # ============================================================
-# PUBLIC JSON DATA
+# PUBLIC JSON
 # ============================================================
 
 def public_ad(ad, side):
 
     return {
         "side": side,
-        "merchant": merchant_name(ad),
+        "merchant": ad["_merchant_name"],
+        "merchant_matched": ad["_merchant_matched"],
         "price": str(decimal_value(ad.get("price", 0))),
-        "completed_orders": ad.get("_orders", 0),
-        "completion_rate_percent": str(
-            ad.get("_rate", Decimal("0")) * 100
+        "completed_orders": ad["_orders"],
+        "completion_rate_percent": (
+            str(ad["_rate"] * 100)
+            if ad["_rate"] is not None else None
         ),
-        "verified": ad.get("_verified"),
-        "available_quantity": str(ad.get("_quantity", 0)),
-        "minimum_order": str(ad.get("_minimum", 0)),
-        "maximum_order": str(ad.get("_maximum", 0)),
-        "payment_methods": get_payment_methods(ad),
-        "advertisement_id": clean_text(
-            first_value(ad, ["advId", "advertisementId", "adId", "id"], "")
-        )
+        "completion_rate_30d_percent": (
+            str(ad["_rate_30d"] * 100)
+            if ad["_rate_30d"] is not None else None
+        ),
+        "certification_present": ad["_verified"],
+        "available_quantity": str(ad["_available"]),
+        "minimum_order": str(ad["_minimum"]),
+        "maximum_order": str(ad["_maximum"]),
+        "payment_methods": payment_methods(ad),
+        "advertisement_id": clean_text(ad.get("advId")),
+        "advertisement_number": clean_text(ad.get("advNo"))
     }
 
 
 def public_snapshot(snapshot):
 
-    if not snapshot:
-        return None
-
     return {
         "market": f"{TOKEN}/{FIAT}",
-        "scan_time": snapshot.get("scan_time"),
-        "raw_buy": snapshot.get("raw_buy", 0),
-        "raw_sell": snapshot.get("raw_sell", 0),
+        "account_mode": "CLASSIC",
+        "scan_time": snapshot["scan_time"],
+        "raw_buy": snapshot["raw_buy"],
+        "raw_sell": snapshot["raw_sell"],
+        "unmatched_merchants": snapshot["unmatched"],
         "qualified_buy": [
             public_ad(ad, "buy")
-            for ad in snapshot.get("buy", [])
+            for ad in snapshot["buy"]
         ],
         "qualified_sell": [
             public_ad(ad, "sell")
-            for ad in snapshot.get("sell", [])
+            for ad in snapshot["sell"]
         ]
     }
 
@@ -905,16 +983,17 @@ def public_snapshot(snapshot):
 # STATE UPDATE
 # ============================================================
 
-def update_scan_state(snapshot):
+def update_state(snapshot):
 
     global last_snapshot
     global last_scan_time
     global last_successful_scan
     global scan_count
-    global last_raw_buy_count
-    global last_raw_sell_count
-    global last_qualified_buy_count
-    global last_qualified_sell_count
+    global raw_buy_count
+    global raw_sell_count
+    global qualified_buy_count
+    global qualified_sell_count
+    global unmatched_merchant_count
     global last_error
     global scanner_status
 
@@ -927,11 +1006,13 @@ def update_scan_state(snapshot):
 
         scan_count += 1
 
-        last_raw_buy_count = snapshot["raw_buy"]
-        last_raw_sell_count = snapshot["raw_sell"]
+        raw_buy_count = snapshot["raw_buy"]
+        raw_sell_count = snapshot["raw_sell"]
 
-        last_qualified_buy_count = len(snapshot["buy"])
-        last_qualified_sell_count = len(snapshot["sell"])
+        qualified_buy_count = len(snapshot["buy"])
+        qualified_sell_count = len(snapshot["sell"])
+
+        unmatched_merchant_count = snapshot["unmatched"]
 
         last_error = None
         scanner_status = "running"
@@ -948,48 +1029,50 @@ def report_error(message):
 
     with state_lock:
 
-        is_new_error = message != last_error
+        new_error = message != last_error
 
         last_error = message
         scanner_status = "error"
 
     log.error(message)
 
-    if is_new_error:
+    if new_error:
 
         try:
             telegram_send_long(
-                "MATU P2P MONITOR ERROR\n\n"
+                "MATU CLASSIC P2P MONITOR ERROR\n\n"
                 + message
             )
+
         except Exception:
             log.exception("Telegram error notification failed")
 
 
 # ============================================================
-# MAIN MONITOR
+# MONITOR LOOP
 # ============================================================
 
 def run_monitor():
 
-    global last_snapshot_signature
+    global last_signature
     global last_heartbeat
 
     validate_config()
 
     telegram_send(
-        "MATU P2P MONITOR STARTED\n\n"
+        "MATU CLASSIC P2P MONITOR STARTED\n\n"
         "Exchange: Bitget\n"
         f"Market: {TOKEN}/{FIAT}\n"
+        "Account mode: CLASSIC\n"
         "Mode: READ ONLY\n"
-        f"Interval: {SCAN_INTERVAL} seconds\n"
+        f"Scan interval: {SCAN_INTERVAL} seconds\n"
         f"Minimum orders: {MIN_COMPLETED_ORDERS}\n"
         f"Minimum completion: {MIN_COMPLETION_RATE * 100}%\n"
-        f"Verified merchants required: {REQUIRE_VERIFIED_MERCHANT}\n\n"
-        "Waiting for first API scan..."
+        f"Certification required: {REQUIRE_VERIFIED_MERCHANT}\n\n"
+        "Waiting for first Classic API scan..."
     )
 
-    log.info("MATU P2P monitor started")
+    log.info("MATU Classic P2P monitor started")
 
     while True:
 
@@ -1001,18 +1084,17 @@ def run_monitor():
             signature = snapshot_signature(snapshot)
 
             with state_lock:
-                previous_signature = last_snapshot_signature
+                previous_signature = last_signature
                 previous_heartbeat = last_heartbeat
 
             changed = signature != previous_signature
 
-            now = time.time()
-
             heartbeat_due = (
-                now - previous_heartbeat >= HEARTBEAT_SECONDS
+                time.time() - previous_heartbeat
+                >= HEARTBEAT_SECONDS
             )
 
-            update_scan_state(snapshot)
+            update_state(snapshot)
 
             if changed or heartbeat_due:
 
@@ -1021,11 +1103,12 @@ def run_monitor():
                 )
 
                 with state_lock:
-                    last_snapshot_signature = signature
-                    last_heartbeat = now
+                    last_signature = signature
+                    last_heartbeat = time.time()
 
                 log.info(
-                    "Successful scan: %s raw buy, %s raw sell, "
+                    "Successful Classic scan: "
+                    "%s buy ads, %s sell ads, "
                     "%s qualified buy, %s qualified sell",
                     snapshot["raw_buy"],
                     snapshot["raw_sell"],
@@ -1047,7 +1130,7 @@ def run_monitor():
 
 
 # ============================================================
-# BACKGROUND SCANNER
+# BACKGROUND THREAD
 # ============================================================
 
 def scanner_worker():
@@ -1080,13 +1163,13 @@ def start_scanner():
 
         scanner_thread = threading.Thread(
             target=scanner_worker,
-            name="MATU-P2P-Scanner",
+            name="MATU-Classic-P2P-Scanner",
             daemon=True
         )
 
         scanner_thread.start()
 
-        log.info("Background scanner thread started")
+        log.info("Classic P2P scanner thread started")
 
 
 # ============================================================
@@ -1099,9 +1182,10 @@ def home():
     return jsonify({
         "app": APP_NAME,
         "status": "running",
+        "account_mode": "CLASSIC",
         "mode": "READ ONLY",
         "market": f"{TOKEN}/{FIAT}",
-        "scan_interval_seconds": SCAN_INTERVAL,
+        "scan_interval": SCAN_INTERVAL,
         "scanner_status": scanner_status
     }), 200
 
@@ -1120,7 +1204,7 @@ def status():
 
     with state_lock:
 
-        thread_alive = (
+        alive = (
             scanner_thread is not None
             and scanner_thread.is_alive()
         )
@@ -1128,8 +1212,9 @@ def status():
         return jsonify({
             "app": APP_NAME,
             "web_status": "running",
+            "account_mode": "CLASSIC",
             "scanner_status": scanner_status,
-            "scanner_thread_alive": thread_alive,
+            "scanner_thread_alive": alive,
             "mode": "READ ONLY",
             "market": f"{TOKEN}/{FIAT}",
             "scan_interval_seconds": SCAN_INTERVAL,
@@ -1137,10 +1222,12 @@ def status():
             "last_scan": last_scan_time,
             "last_successful_scan": last_successful_scan,
             "last_error": last_error,
-            "raw_buy_ads": last_raw_buy_count,
-            "raw_sell_ads": last_raw_sell_count,
-            "qualified_buy_ads": last_qualified_buy_count,
-            "qualified_sell_ads": last_qualified_sell_count
+            "raw_buy_ads": raw_buy_count,
+            "raw_sell_ads": raw_sell_count,
+            "qualified_buy_ads": qualified_buy_count,
+            "qualified_sell_ads": qualified_sell_count,
+            "unmatched_merchants": unmatched_merchant_count,
+            "cached_merchants": len(merchant_cache)
         }), 200
 
 
@@ -1148,16 +1235,15 @@ def status():
 def markets():
 
     with state_lock:
+
         snapshot = copy.deepcopy(last_snapshot)
         error = last_error
-        status_value = scanner_status
 
     if snapshot is None:
 
         return jsonify({
             "status": "waiting",
             "message": "No successful market scan yet.",
-            "scanner_status": status_value,
             "last_error": error
         }), 503
 
@@ -1172,19 +1258,19 @@ def health():
 
     with state_lock:
 
-        thread_alive = (
+        alive = (
             scanner_thread is not None
             and scanner_thread.is_alive()
         )
 
         ready = (
-            thread_alive
+            alive
             and last_successful_scan is not None
         )
 
         return jsonify({
             "web": "alive",
-            "scanner_thread_alive": thread_alive,
+            "scanner_thread_alive": alive,
             "first_successful_scan_completed": (
                 last_successful_scan is not None
             ),
