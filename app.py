@@ -1,3 +1,4 @@
+
 import os
 import time
 import hmac
@@ -6,7 +7,6 @@ import hashlib
 import logging
 import threading
 import copy
-import json
 import requests
 
 from decimal import Decimal, InvalidOperation
@@ -16,7 +16,7 @@ from flask import Flask, jsonify
 
 # ============================================================
 # MATU - BITGET P2P MARKET MONITOR
-# READ ONLY - NEVER PLACES OR RELEASES ORDERS
+# READ ONLY - NO ORDERS, PAYMENTS, RELEASES OR TRANSFERS
 # ============================================================
 
 APP_NAME = "MATU P2P MONITOR"
@@ -25,7 +25,6 @@ BASE_URL = "https://api.bitget.com"
 AD_LIST_ENDPOINT = "/api/v3/p2p/ad-list"
 
 PORT = int(os.getenv("PORT", "10000"))
-
 SCAN_INTERVAL = max(5, int(os.getenv("SCAN_INTERVAL", "5")))
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
 
@@ -33,9 +32,8 @@ TOKEN = os.getenv("TOKEN", "USDT").upper()
 FIAT = os.getenv("FIAT", "NGN").upper()
 
 PAGE_NUMBER = int(os.getenv("PAGE_NUMBER", "1"))
-PAGE_LIMIT = min(20, max(1, int(os.getenv("PAGE_LIMIT", "10"))))
+PAGE_LIMIT = min(10, max(1, int(os.getenv("PAGE_LIMIT", "10"))))
 
-# Merchant quality filters
 MIN_COMPLETED_ORDERS = int(
     os.getenv("MIN_COMPLETED_ORDERS", "500")
 )
@@ -44,21 +42,13 @@ MIN_COMPLETION_RATE = Decimal(
     os.getenv("MIN_COMPLETION_RATE", "0.95")
 )
 
-# Require a recognizable positive verification field.
-# Unknown verification status is NOT treated as verified.
 REQUIRE_VERIFIED_MERCHANT = (
     os.getenv("REQUIRE_VERIFIED_MERCHANT", "true").lower()
     in ("1", "true", "yes")
 )
 
-# Require available USDT and valid advertised order limits.
-REQUIRE_AVAILABLE_QUANTITY = True
-
 TRADE_AMOUNT = os.getenv("TRADE_AMOUNT", "0")
-
-HEARTBEAT_SECONDS = int(
-    os.getenv("HEARTBEAT_SECONDS", "900")
-)
+HEARTBEAT_SECONDS = int(os.getenv("HEARTBEAT_SECONDS", "900"))
 
 # ============================================================
 # CREDENTIALS
@@ -69,14 +59,13 @@ API_SECRET = os.getenv("BITGET_API_SECRET", "").strip()
 API_PASSPHRASE = os.getenv("BITGET_API_PASSPHRASE", "").strip()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-
 CHAT_ID = (
     os.getenv("TELEGRAM_CHAT_ID", "")
     or os.getenv("CHAT_ID", "")
 ).strip()
 
 # ============================================================
-# LOGGING
+# LOGGING AND FLASK
 # ============================================================
 
 logging.basicConfig(
@@ -85,13 +74,7 @@ logging.basicConfig(
 )
 
 log = logging.getLogger(APP_NAME)
-
 session = requests.Session()
-
-# ============================================================
-# FLASK APPLICATION
-# IMPORTANT: GUNICORN EXPECTS app:app
-# ============================================================
 
 app = Flask(__name__)
 
@@ -106,15 +89,14 @@ scanner_thread = None
 
 last_snapshot = None
 last_snapshot_signature = None
-
 last_scan_time = None
 last_successful_scan = None
 last_heartbeat = 0
-
 last_error = None
-scanner_status = "starting"
 
+scanner_status = "starting"
 scan_count = 0
+
 last_raw_buy_count = 0
 last_raw_sell_count = 0
 last_qualified_buy_count = 0
@@ -122,7 +104,7 @@ last_qualified_sell_count = 0
 
 
 # ============================================================
-# GENERAL HELPERS
+# HELPERS
 # ============================================================
 
 def now_utc():
@@ -130,47 +112,48 @@ def now_utc():
 
 
 def decimal_value(value, default="0"):
-
     if value is None or value == "":
         return Decimal(default)
 
     try:
         return Decimal(str(value).replace(",", "").strip())
-
     except (InvalidOperation, TypeError, ValueError):
         return Decimal(default)
 
 
 def safe_int(value, default=0):
-
     try:
         return int(decimal_value(value))
-
     except Exception:
         return default
 
 
-def format_money(value):
-    return f"{decimal_value(value):,.2f}"
-
-
 def clean_text(value):
-
     if value is None:
         return ""
 
-    text = str(value)
-
     return (
-        text.replace("<", "")
+        str(value)
+        .replace("<", "")
         .replace(">", "")
         .replace("\n", " ")
         .replace("\r", " ")
     )
 
 
-def truthy(value):
+def first_value(data, keys, default=None):
+    if not isinstance(data, dict):
+        return default
 
+    for key in keys:
+        value = data.get(key)
+        if value is not None and value != "":
+            return value
+
+    return default
+
+
+def truthy(value):
     if isinstance(value, bool):
         return value
 
@@ -181,30 +164,9 @@ def truthy(value):
         return False
 
     return str(value).strip().lower() in {
-        "true",
-        "yes",
-        "1",
-        "verified",
-        "certified",
-        "gold",
-        "merchant",
-        "online"
+        "true", "yes", "1", "verified",
+        "certified", "gold", "merchant"
     }
-
-
-def first_value(data, keys, default=None):
-
-    if not isinstance(data, dict):
-        return default
-
-    for key in keys:
-
-        value = data.get(key)
-
-        if value is not None and value != "":
-            return value
-
-    return default
 
 
 # ============================================================
@@ -220,29 +182,22 @@ def validate_config():
         "BITGET_API_SECRET": API_SECRET,
         "BITGET_API_PASSPHRASE": API_PASSPHRASE,
         "BOT_TOKEN": BOT_TOKEN,
-        "TELEGRAM_CHAT_ID or CHAT_ID": CHAT_ID,
+        "TELEGRAM_CHAT_ID or CHAT_ID": CHAT_ID
     }
 
     for name, value in required.items():
-
         if not value:
             missing.append(name)
 
     if missing:
-
         raise RuntimeError(
             "Missing environment variables: "
             + ", ".join(missing)
         )
 
-    if MIN_COMPLETION_RATE < 0 or MIN_COMPLETION_RATE > 1:
+    if not Decimal("0") <= MIN_COMPLETION_RATE <= Decimal("1"):
         raise RuntimeError(
             "MIN_COMPLETION_RATE must be between 0 and 1"
-        )
-
-    if PAGE_LIMIT < 1 or PAGE_LIMIT > 20:
-        raise RuntimeError(
-            "PAGE_LIMIT must be between 1 and 20"
         )
 
 
@@ -294,7 +249,7 @@ def bitget_get(endpoint, params):
         "ACCESS-TIMESTAMP": timestamp,
         "ACCESS-PASSPHRASE": API_PASSPHRASE,
         "Content-Type": "application/json",
-        "locale": "en-US",
+        "locale": "en-US"
     }
 
     response = session.get(
@@ -303,28 +258,38 @@ def bitget_get(endpoint, params):
         timeout=REQUEST_TIMEOUT
     )
 
-    response.raise_for_status()
+    # IMPORTANT CORRECTION:
+    # Capture Bitget's actual error body instead of hiding it
+    # behind requests' generic HTTPError message.
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Bitget HTTP {response.status_code}: "
+            f"{response.text[:2000]}"
+        )
 
     try:
         result = response.json()
-
     except ValueError:
         raise RuntimeError(
-            "Bitget returned a response that was not valid JSON"
+            "Bitget returned invalid JSON: "
+            + response.text[:2000]
         )
 
     if not isinstance(result, dict):
         raise RuntimeError(
-            "Unexpected Bitget response format"
+            "Unexpected Bitget response format: "
+            + str(result)[:2000]
         )
 
     if str(result.get("code")) != "00000":
-
         raise RuntimeError(
             "Bitget API error: "
             + str(result.get("code"))
             + " - "
             + str(result.get("msg"))
+            + " | Response: "
+            + str(result)[:1500]
         )
 
     return result
@@ -354,13 +319,7 @@ def telegram_send(message):
 
     response.raise_for_status()
 
-    try:
-        result = response.json()
-
-    except ValueError:
-        raise RuntimeError(
-            "Telegram returned invalid JSON"
-        )
+    result = response.json()
 
     if not result.get("ok"):
         raise RuntimeError(
@@ -369,9 +328,6 @@ def telegram_send(message):
 
 
 def telegram_send_long(message):
-
-    # Telegram message limit is 4096 characters.
-    # Keep each message comfortably below that limit.
 
     max_length = 3800
 
@@ -385,16 +341,13 @@ def telegram_send_long(message):
     while len(remaining) > max_length:
 
         split_at = remaining.rfind(
-            "\n",
-            0,
-            max_length
+            "\n", 0, max_length
         )
 
         if split_at < 500:
             split_at = max_length
 
         chunks.append(remaining[:split_at])
-
         remaining = remaining[split_at:].lstrip()
 
     if remaining:
@@ -403,7 +356,6 @@ def telegram_send_long(message):
     total = len(chunks)
 
     for index, chunk in enumerate(chunks, start=1):
-
         telegram_send(
             f"MATU REPORT PART {index}/{total}\n\n"
             + chunk
@@ -411,7 +363,7 @@ def telegram_send_long(message):
 
 
 # ============================================================
-# RESPONSE EXTRACTION
+# EXTRACT ADVERTISEMENT DATA
 # ============================================================
 
 def extract_ad_list(result):
@@ -423,18 +375,10 @@ def extract_ad_list(result):
 
     if isinstance(data, dict):
 
-        possible_keys = (
-            "list",
-            "records",
-            "ads",
-            "adList",
-            "ad_list",
-            "rows",
-            "items"
-        )
-
-        for key in possible_keys:
-
+        for key in (
+            "list", "records", "ads",
+            "adList", "ad_list", "rows", "items"
+        ):
             value = data.get(key)
 
             if isinstance(value, list):
@@ -442,13 +386,12 @@ def extract_ad_list(result):
 
     raise RuntimeError(
         "Unrecognized Bitget ad-list response structure. "
-        "The response's data structure must be checked against "
-        "the current UTA P2P API documentation."
+        "Response: " + str(result)[:2000]
     )
 
 
 # ============================================================
-# FETCH BITGET P2P ADVERTISEMENTS
+# FETCH BITGET ADVERTISEMENTS
 # ============================================================
 
 def fetch_ads(side):
@@ -458,7 +401,7 @@ def fetch_ads(side):
         "fiat": FIAT,
         "side": side,
         "pageNum": str(PAGE_NUMBER),
-        "limit": str(PAGE_LIMIT),
+        "limit": str(PAGE_LIMIT)
     }
 
     if decimal_value(TRADE_AMOUNT) > 0:
@@ -473,14 +416,14 @@ def fetch_ads(side):
 
     if not all(isinstance(ad, dict) for ad in ads):
         raise RuntimeError(
-            "Bitget advertisement list contains unexpected records"
+            "Bitget returned unexpected advertisement records"
         )
 
     return ads
 
 
 # ============================================================
-# MERCHANT FIELD EXTRACTION
+# MERCHANT INFORMATION
 # ============================================================
 
 def merchant_order_count(ad):
@@ -525,7 +468,6 @@ def merchant_completion_rate(ad):
 
 def merchant_verification_status(ad):
 
-    # Check common direct and nested merchant fields.
     keys = [
         "isVerified",
         "verified",
@@ -541,23 +483,18 @@ def merchant_verification_status(ad):
     for key in keys:
 
         if key in ad:
-
             value = ad.get(key)
 
-            if isinstance(value, (dict, list)):
-                continue
+            if not isinstance(value, (dict, list)):
+                return truthy(value)
 
-            return truthy(value)
-
-    nested_keys = [
+    for nested_key in (
         "merchant",
         "merchantInfo",
         "userInfo",
         "advertiser",
         "publisher"
-    ]
-
-    for nested_key in nested_keys:
+    ):
 
         nested = ad.get(nested_key)
 
@@ -566,15 +503,11 @@ def merchant_verification_status(ad):
             for key in keys:
 
                 if key in nested:
-
                     value = nested.get(key)
 
-                    if isinstance(value, (dict, list)):
-                        continue
+                    if not isinstance(value, (dict, list)):
+                        return truthy(value)
 
-                    return truthy(value)
-
-    # Unknown is deliberately not treated as verified.
     return None
 
 
@@ -596,7 +529,7 @@ def merchant_name(ad):
     if value:
         return clean_text(value)
 
-    for key in (
+    for nested_key in (
         "merchant",
         "merchantInfo",
         "userInfo",
@@ -604,7 +537,7 @@ def merchant_name(ad):
         "publisher"
     ):
 
-        nested = ad.get(key)
+        nested = ad.get(nested_key)
 
         if isinstance(nested, dict):
 
@@ -628,7 +561,7 @@ def merchant_name(ad):
 
 
 # ============================================================
-# ADVERTISEMENT FILTERS
+# MERCHANT FILTERS
 # ============================================================
 
 def qualify_merchants(ads):
@@ -693,10 +626,9 @@ def qualify_merchants(ads):
             )
         )
 
-        if REQUIRE_AVAILABLE_QUANTITY and quantity <= 0:
+        if quantity <= 0:
             continue
 
-        # Do not show records with unusable or missing limits.
         if minimum <= 0 or maximum <= 0:
             continue
 
@@ -743,23 +675,22 @@ def get_payment_methods(ad):
             names.append(clean_text(method))
             continue
 
-        if not isinstance(method, dict):
-            continue
+        if isinstance(method, dict):
 
-        name = first_value(
-            method,
-            [
-                "payMethodName",
-                "paymentMethod",
-                "paymentName",
-                "name",
-                "methodName"
-            ],
-            None
-        )
+            name = first_value(
+                method,
+                [
+                    "payMethodName",
+                    "paymentMethod",
+                    "paymentName",
+                    "name",
+                    "methodName"
+                ],
+                None
+            )
 
-        if name:
-            names.append(clean_text(name))
+            if name:
+                names.append(clean_text(name))
 
     return names
 
@@ -772,13 +703,7 @@ def format_ad(ad, side):
 
     name = merchant_name(ad)
 
-    price = decimal_value(
-        first_value(ad, ["price"], 0)
-    )
-
-    quantity = ad["_quantity"]
-    minimum = ad["_minimum"]
-    maximum = ad["_maximum"]
+    price = decimal_value(ad.get("price", 0))
 
     rate = ad["_rate"] * Decimal("100")
 
@@ -788,12 +713,6 @@ def format_ad(ad, side):
         ", ".join(methods)
         if methods
         else "Not supplied"
-    )
-
-    verification_text = (
-        "Verified field confirmed"
-        if ad["_verified"] is True
-        else "Verification not confirmed"
     )
 
     advertisement_id = clean_text(
@@ -810,10 +729,10 @@ def format_ad(ad, side):
         f"Price: NGN {price:,.2f} / USDT\n"
         f"Completed orders: {ad['_orders']:,}\n"
         f"Completion rate: {rate:.2f}%\n"
-        f"Verification: {verification_text}\n"
-        f"Available USDT: {quantity:,.4f}\n"
-        f"Minimum: NGN {minimum:,.2f}\n"
-        f"Maximum: NGN {maximum:,.2f}\n"
+        f"Verification confirmed: {ad['_verified']}\n"
+        f"Available USDT: {ad['_quantity']:,.4f}\n"
+        f"Minimum: NGN {ad['_minimum']:,.2f}\n"
+        f"Maximum: NGN {ad['_maximum']:,.2f}\n"
         f"Payment: {payment_text}\n"
         f"Advertisement ID: {advertisement_id}\n"
     )
@@ -830,10 +749,6 @@ def make_snapshot():
 
     qualified_buy = qualify_merchants(buy_ads)
     qualified_sell = qualify_merchants(sell_ads)
-
-    # Sort by price.
-    # Buy ads: highest first.
-    # Sell ads: lowest first.
 
     qualified_buy.sort(
         key=lambda ad: decimal_value(ad.get("price", 0)),
@@ -854,18 +769,15 @@ def make_snapshot():
 
 
 # ============================================================
-# SNAPSHOT SIGNATURE
+# CHANGE DETECTION
 # ============================================================
 
 def snapshot_signature(snapshot):
 
     def encode(ads):
 
-        result = []
-
-        for ad in ads:
-
-            result.append((
+        return tuple(
+            (
                 str(first_value(ad, ["advId", "adId", "id"], "")),
                 str(ad.get("price", "")),
                 str(ad.get("_quantity", "")),
@@ -874,9 +786,9 @@ def snapshot_signature(snapshot):
                 str(ad.get("_orders", "")),
                 str(ad.get("_rate", "")),
                 str(ad.get("_verified", ""))
-            ))
-
-        return tuple(result)
+            )
+            for ad in ads
+        )
 
     return (
         encode(snapshot["buy"]),
@@ -904,11 +816,9 @@ def build_report(snapshot):
         f"Scan interval: {SCAN_INTERVAL} seconds",
         "",
         "MERCHANT FILTERS",
-        f"Minimum completed orders: {MIN_COMPLETED_ORDERS}",
-        f"Minimum completion rate: "
-        f"{MIN_COMPLETION_RATE * 100}%",
-        f"Require verified merchant: "
-        f"{REQUIRE_VERIFIED_MERCHANT}",
+        f"Minimum orders: {MIN_COMPLETED_ORDERS}",
+        f"Minimum completion: {MIN_COMPLETION_RATE * 100}%",
+        f"Verified merchants required: {REQUIRE_VERIFIED_MERCHANT}",
         "",
         "MARKET COUNTS",
         f"Raw buy ads: {snapshot['raw_buy']}",
@@ -920,37 +830,24 @@ def build_report(snapshot):
     ]
 
     if buy_ads:
-
         for ad in buy_ads[:5]:
             lines.append(format_ad(ad, "BUY"))
-
     else:
-        lines.append(
-            "No buy advertisements passed all filters."
-        )
+        lines.append("No buy advertisements passed all filters.")
 
-    lines.extend([
-        "",
-        "TOP SELL ADVERTISEMENTS"
-    ])
+    lines.extend(["", "TOP SELL ADVERTISEMENTS"])
 
     if sell_ads:
-
         for ad in sell_ads[:5]:
             lines.append(format_ad(ad, "SELL"))
-
     else:
-        lines.append(
-            "No sell advertisements passed all filters."
-        )
+        lines.append("No sell advertisements passed all filters.")
 
     lines.extend([
         "",
         "IMPORTANT",
-        "These are advertised prices, not guaranteed",
-        "executable prices or confirmed profit.",
-        "Merchant verification is only accepted when",
-        "the API response provides a recognized positive field.",
+        "Prices are advertised prices, not guaranteed executable prices.",
+        "Verification is only accepted when a recognized positive field exists.",
         "No trades have been executed.",
         "MATU IS READ ONLY."
     ])
@@ -959,7 +856,7 @@ def build_report(snapshot):
 
 
 # ============================================================
-# SAFE JSON CONVERSION
+# PUBLIC JSON DATA
 # ============================================================
 
 def public_ad(ad, side):
@@ -967,30 +864,18 @@ def public_ad(ad, side):
     return {
         "side": side,
         "merchant": merchant_name(ad),
-        "price": str(
-            decimal_value(ad.get("price", 0))
-        ),
+        "price": str(decimal_value(ad.get("price", 0))),
         "completed_orders": ad.get("_orders", 0),
         "completion_rate_percent": str(
             ad.get("_rate", Decimal("0")) * 100
         ),
         "verified": ad.get("_verified"),
-        "available_quantity": str(
-            ad.get("_quantity", Decimal("0"))
-        ),
-        "minimum_order": str(
-            ad.get("_minimum", Decimal("0"))
-        ),
-        "maximum_order": str(
-            ad.get("_maximum", Decimal("0"))
-        ),
+        "available_quantity": str(ad.get("_quantity", 0)),
+        "minimum_order": str(ad.get("_minimum", 0)),
+        "maximum_order": str(ad.get("_maximum", 0)),
         "payment_methods": get_payment_methods(ad),
         "advertisement_id": clean_text(
-            first_value(
-                ad,
-                ["advId", "advertisementId", "adId", "id"],
-                ""
-            )
+            first_value(ad, ["advId", "advertisementId", "adId", "id"], "")
         )
     }
 
@@ -1017,7 +902,7 @@ def public_snapshot(snapshot):
 
 
 # ============================================================
-# SHARED STATE UPDATE
+# STATE UPDATE
 # ============================================================
 
 def update_scan_state(snapshot):
@@ -1073,42 +958,34 @@ def report_error(message):
     if is_new_error:
 
         try:
-
             telegram_send_long(
                 "MATU P2P MONITOR ERROR\n\n"
                 + message
             )
-
         except Exception:
-
-            log.exception(
-                "Telegram error notification failed"
-            )
+            log.exception("Telegram error notification failed")
 
 
 # ============================================================
-# MAIN MONITOR LOOP
+# MAIN MONITOR
 # ============================================================
 
 def run_monitor():
 
     global last_snapshot_signature
     global last_heartbeat
-    global scanner_status
 
     validate_config()
 
     telegram_send(
         "MATU P2P MONITOR STARTED\n\n"
-        f"Exchange: Bitget\n"
+        "Exchange: Bitget\n"
         f"Market: {TOKEN}/{FIAT}\n"
         "Mode: READ ONLY\n"
-        f"Scan interval: {SCAN_INTERVAL} seconds\n"
+        f"Interval: {SCAN_INTERVAL} seconds\n"
         f"Minimum orders: {MIN_COMPLETED_ORDERS}\n"
-        f"Minimum completion: "
-        f"{MIN_COMPLETION_RATE * 100}%\n"
-        f"Verified merchants required: "
-        f"{REQUIRE_VERIFIED_MERCHANT}\n\n"
+        f"Minimum completion: {MIN_COMPLETION_RATE * 100}%\n"
+        f"Verified merchants required: {REQUIRE_VERIFIED_MERCHANT}\n\n"
         "Waiting for first API scan..."
     )
 
@@ -1121,7 +998,6 @@ def run_monitor():
         try:
 
             snapshot = make_snapshot()
-
             signature = snapshot_signature(snapshot)
 
             with state_lock:
@@ -1133,47 +1009,29 @@ def run_monitor():
             now = time.time()
 
             heartbeat_due = (
-                now - previous_heartbeat
-                >= HEARTBEAT_SECONDS
+                now - previous_heartbeat >= HEARTBEAT_SECONDS
             )
-
-            # Save every successful scan, even if
-            # the market has not changed.
 
             update_scan_state(snapshot)
 
             if changed or heartbeat_due:
 
-                report = build_report(snapshot)
-
-                telegram_send_long(report)
+                telegram_send_long(
+                    build_report(snapshot)
+                )
 
                 with state_lock:
-
                     last_snapshot_signature = signature
                     last_heartbeat = now
 
                 log.info(
-                    "Market scan successful: "
-                    "%s raw buy ads, %s raw sell ads, "
-                    "%s qualified buy ads, %s qualified sell ads",
+                    "Successful scan: %s raw buy, %s raw sell, "
+                    "%s qualified buy, %s qualified sell",
                     snapshot["raw_buy"],
                     snapshot["raw_sell"],
                     len(snapshot["buy"]),
                     len(snapshot["sell"])
                 )
-
-        except requests.exceptions.HTTPError as exc:
-
-            report_error(
-                f"Bitget HTTP error: {exc}"
-            )
-
-        except requests.exceptions.RequestException as exc:
-
-            report_error(
-                f"Network error: {type(exc).__name__}: {exc}"
-            )
 
         except Exception as exc:
 
@@ -1183,12 +1041,9 @@ def run_monitor():
 
         elapsed = time.monotonic() - cycle_start
 
-        sleep_time = max(
-            0.5,
-            SCAN_INTERVAL - elapsed
+        time.sleep(
+            max(0.5, SCAN_INTERVAL - elapsed)
         )
-
-        time.sleep(sleep_time)
 
 
 # ============================================================
@@ -1197,10 +1052,7 @@ def run_monitor():
 
 def scanner_worker():
 
-    global scanner_status
-
     try:
-
         run_monitor()
 
     except Exception as exc:
@@ -1220,10 +1072,7 @@ def start_scanner():
 
     with scanner_start_lock:
 
-        if (
-            scanner_thread is not None
-            and scanner_thread.is_alive()
-        ):
+        if scanner_thread is not None and scanner_thread.is_alive():
             return
 
         with state_lock:
@@ -1253,8 +1102,7 @@ def home():
         "mode": "READ ONLY",
         "market": f"{TOKEN}/{FIAT}",
         "scan_interval_seconds": SCAN_INTERVAL,
-        "scanner_status": scanner_status,
-        "message": "MATU P2P monitor web service is online."
+        "scanner_status": scanner_status
     }), 200
 
 
@@ -1301,14 +1149,16 @@ def markets():
 
     with state_lock:
         snapshot = copy.deepcopy(last_snapshot)
+        error = last_error
+        status_value = scanner_status
 
     if snapshot is None:
 
         return jsonify({
             "status": "waiting",
             "message": "No successful market scan yet.",
-            "scanner_status": scanner_status,
-            "last_error": last_error
+            "scanner_status": status_value,
+            "last_error": error
         }), 503
 
     return jsonify({
@@ -1332,29 +1182,27 @@ def health():
             and last_successful_scan is not None
         )
 
-    return jsonify({
-        "web": "alive",
-        "scanner_thread_alive": thread_alive,
-        "first_successful_scan_completed": (
-            last_successful_scan is not None
-        ),
-        "ready": ready,
-        "time": now_utc()
-    }), 200
+        return jsonify({
+            "web": "alive",
+            "scanner_thread_alive": thread_alive,
+            "first_successful_scan_completed": (
+                last_successful_scan is not None
+            ),
+            "ready": ready,
+            "time": now_utc()
+        }), 200
 
 
 # ============================================================
-# START BACKGROUND SCANNER
-# Gunicorn imports this module as app:app.
-# One Gunicorn worker is required for this in-process scanner.
+# START SCANNER
+# GUNICORN MUST USE ONE WORKER
 # ============================================================
 
 start_scanner()
 
 
 # ============================================================
-# LOCAL DEVELOPMENT START
-# Render/Docker uses Gunicorn instead.
+# LOCAL DEVELOPMENT
 # ============================================================
 
 if __name__ == "__main__":
