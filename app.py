@@ -59,7 +59,7 @@ HEARTBEAT_SECONDS = int(
 
 # Classic API requires a startTime for advertisement queries.
 # Search the previous 90 days, the documented maximum interval.
-AD_LOOKBACK_DAYS = 90
+AD_LOOKBACK_DAYS = 6
 
 # ============================================================
 # CREDENTIALS
